@@ -3,7 +3,7 @@
 ## [0.5.0-alpha.3] — 2026-12-21
 
 > Prepared as `0.5.0-alpha.3` (2026-12-21) as the M7 QA follow-up (see `M7-QA-REVIEW-050.md`). Host-tested
-> (94 tests) and Android-compiled; **not published yet** — the lead publishes in the M9 wrap-up. No decoder
+> (94 tests) and Android-compiled; **released as `0.5.0-alpha.3` (2026-12-21)** after lead verification. No decoder
 > behavior changed; only the MP3 header accessor names/docs/tests and the MP3 host-contract wording.
 
 ### Changed / Deprecated
@@ -43,7 +43,7 @@
   results stand. Moto was not touched.
 - The `samples_per_channel()` deprecation is a warning only; existing code keeps compiling. Removing it would be
   a breaking change for later.
-- `0.5.0-alpha.3` was not published from this branch; the lead publishes in M9.
+- `0.5.0-alpha.3` was published to crates.io by the lead after merge to main.
 
 ## [0.5.0-alpha.2] — 2026-12-21
 
