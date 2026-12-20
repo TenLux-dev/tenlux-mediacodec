@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.0-alpha.1] — 2026-12-21
 
 ### Added
 - **H.263 (`video/3gpp`)** — `VideoCodec::H263` and `MIME_H263 = "video/3gpp"`, re-exported from the crate root
@@ -58,7 +58,7 @@
 ### Changed
 - **Docs / video tables** — module docs and README updated with a video codec table, H.263 and MPEG-4 Part 2
   sections, honest limits and test count (73). `Cargo.toml` description mentions H.263/MPEG-4 Part 2; the version
-  stays **0.3.0-alpha.1** (already published; no version bump, no push/publication).
+  Released as **0.4.0-alpha.1** (2026-12-21).
 
 ### Limits / not claimed
 - **No physical-device testing** of H.263 or MPEG-4 Part 2: only host tests plus
