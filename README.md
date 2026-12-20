@@ -2,11 +2,12 @@
 
 Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec decoding** over the NDK ByteBuffer API.
 
-> **Status: alpha.** The pure Rust core is covered by host tests (45) and the Android target compiles, but this
+> **Status: alpha.** The pure Rust core is covered by host tests (46) and the Android target compiles, but this
 > release has not yet been validated on a physical device. Pin an exact version and expect API changes.
 
-> AV1 (`video/av01`, `av1C` CSD), Opus (`audio/opus`, full `OpusHead` as `csd-0`) and VP8 (`video/x-vnd.on2.vp8`,
-> lazy from the first keyframe like VP9) work through MediaCodec when the platform has a decoder;
+> AV1 (`video/av01`, `av1C` CSD), Opus (`audio/opus`, `csd-0` = full `OpusHead`, `csd-1` = codec delay/pre-skip
+> in ns, `csd-2` = seek pre-roll in ns) and VP8 (`video/x-vnd.on2.vp8`, lazy from the first keyframe like VP9) work
+> through MediaCodec when the platform has a decoder;
 > `decoder_is_available` is the availability gate and host stubs return clear `NotImplemented` errors (the FFmpeg
 > fallback stays engine-side, not in this crate).
 
@@ -32,14 +33,23 @@ feature. On other targets the same public API compiles, codec constructors retur
   (PS) to the extent the platform codec supports them. Requests float PCM first and retries with a fresh 16-bit
   codec if the request is refused. The actual output encoding is always read back from the codec (some MediaTek
   decoders silently emit 16-bit and omit `pcm-encoding`).
-- **Opus decoding** — `OpusDecoder` drives `audio/opus` with raw Opus packets and the complete raw `OpusHead`
-  packet as `csd-0` (MediaCodec/ExoPlayer convention). The header parser handles mapping family 0 (mono/stereo, no
-  table) and mapping family 1 (stream count, coupled count and channel mapping table, including silent `255`
-  entries); the same bytes are kept verbatim in `csd-0`. `sample-rate` is always 48000 (the OpusHead input rate is
-  informational), `channel-count` comes from the header. Mapping families above 1 and OpusHead versions other than 1
-  return `NotImplemented`. The decoder shares AAC's owned planar-f32 PCM pipeline and float-to-16-bit fallback.
-  `pre_skip` samples are not removed by this crate: the caller discards the first `head.pre_skip` 48 kHz sample
-  frames after the first drain.
+- **Opus decoding** — `OpusDecoder` drives `audio/opus` with raw Opus packets and all three codec-specific buffers
+  required by Android's MediaCodec "Codec-specific Data" table for Opus:
+  `csd-0` = the complete raw `OpusHead` packet;
+  `csd-1` = pre-skip/codec delay in nanoseconds, unsigned 64-bit native-order, computed as
+  `pre_skip * 1_000_000_000 / 48000` (the same formula as AOSP `MyOpusExtractor::verifyOpusHeader`; it overrides the
+  pre-skip in the identification header);
+  `csd-2` = seek pre-roll in nanoseconds, unsigned 64-bit native-order (80 ms = 80,000,000 ns, matching AOSP
+  `OggExtractor.cpp`'s `kOpusSeekPreRollUs = 80000` and RFC 7845).
+  AOSP's `C2SoftOpusDec` consumes these three buffers as codec-config input, converts `csd-1` to `mCodecDelay` and
+  sets `mSamplesToDiscard = mCodecDelay`, so it discards the codec delay/pre-skip itself: do **not** drop `pre_skip`
+  samples a second time after `drain`. This crate performs no additional pre-skip trimming. (With only `csd-0`, the
+  same decoder misreads the first two real packets as delay/pre-roll values.) The header parser handles mapping
+  family 0 (mono/stereo, no table) and mapping family 1 (stream count, coupled count and channel mapping table,
+  including silent `255` entries); the same bytes are kept verbatim in `csd-0`. `sample-rate` is always 48000 (the
+  OpusHead input rate is informational), `channel-count` comes from the header. Mapping families above 1 and
+  OpusHead versions other than 1 return `NotImplemented`. The decoder shares AAC's owned planar-f32 PCM pipeline and
+  float-to-16-bit fallback.
 - **PCM output** — converts interleaved 16-bit or float PCM to owned planar `f32` blocks with presentation
   timestamps. Partial sample frames are preserved across buffers. The buffer is a front-consumed `VecDeque<u8>`,
   not a `Vec` shifted with `Vec::drain(..offset)` in the hot path.
@@ -61,8 +71,9 @@ feature. On other targets the same public API compiles, codec constructors retur
 - No MP3, Vorbis, FLAC or other audio codecs beyond AAC and Opus. AAC input is a raw access unit plus an
   AudioSpecificConfig (ADTS framing is not parsed here). Opus input is raw Opus packets plus the raw `OpusHead`
   packet: Ogg/WebM demuxing is not part of this crate, ISOBMFF `dOps` (a different layout) must be converted to
-  `OpusHead` by the caller, mapping families above 1 are rejected with `NotImplemented`, and `pre_skip` trimming is
-  left to the caller.
+  `OpusHead` by the caller, and mapping families above 1 are rejected with `NotImplemented`. The codec delay is
+  signalled through `csd-1` as the Android table requires; decoders that ignore `csd-1` (or use a different pre-skip
+  convention) are not compensated by this crate.
 - No 10-bit, 4:2:2 or 4:4:4 video, and no RGB output. AV1 support is the 8-bit 4:2:0 `av1C` parser/CSD builder plus
   the lazy-size decode path only; 10-bit AV1 is rejected with `NotImplemented`. H.265 Main 10 and other unsupported
   profiles are rejected with `NotImplemented`.
@@ -76,7 +87,7 @@ feature. On other targets the same public API compiles, codec constructors retur
   its own I420 `Vec`). Missing platform decoders are probed on each call, while successful probes are cached.
 - Not tested on a device in this change (host tests and the aarch64 Android compile check only). Vendor decoder
   quirks beyond those inherited from Ladybird's reviewed implementation may still surface; in particular the
-  VP8/AV1 lazy paths and Opus `OpusHead`/decode loop have no physical-device validation yet.
+  VP8/AV1 lazy paths and Opus `OpusHead`/three-buffer CSD/decode loop have no physical-device validation yet.
 
 ## Supported platform
 
@@ -91,7 +102,7 @@ feature. On other targets the same public API compiles, codec constructors retur
 From this directory:
 
 ```sh
-# Host: 45 tests (32 from 0.1.0 + 6 av1C/OpusHead + 7 VP8/Opus fix tests), clippy clean.
+# Host: 46 tests (32 from 0.1.0 + 6 av1C/OpusHead + 7 VP8/Opus alpha.2 tests + 1 Opus CSD test), clippy clean.
 cargo check --all-targets
 cargo test --lib
 cargo clippy --lib -- -D warnings

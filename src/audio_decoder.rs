@@ -21,6 +21,15 @@ pub const MIME_AAC: &str = "audio/mp4a-latm";
 pub const MIME_OPUS: &str = "audio/opus";
 /// Opus always decodes at 48 kHz; `OpusHead::input_sample_rate` is informational only.
 pub const OPUS_SAMPLE_RATE: u32 = 48_000;
+/// Seek pre-roll in nanoseconds: AOSP `OggExtractor.cpp` uses `kOpusSeekPreRollUs = 80000` (80 ms), matching the
+/// RFC 7845 recommendation. It is passed to MediaCodec as `csd-2` (unsigned 64-bit native-order).
+pub const OPUS_SEEK_PREROLL_NS: u64 = 80_000_000;
+
+/// Converts `OpusHead::pre_skip` samples at 48 kHz to codec-delay nanoseconds. This matches AOSP
+/// `MyOpusExtractor::verifyOpusHeader`: `pre_skip * 1_000_000_000ll / 48000` (integer division, truncating).
+pub const fn opus_codec_delay_ns(pre_skip: u16) -> u64 {
+    pre_skip as u64 * 1_000_000_000 / OPUS_SAMPLE_RATE as u64
+}
 
 const INPUT_WAIT_TIMEOUT_US: i64 = 5_000;
 const INPUT_QUEUE_ATTEMPTS: u32 = 200;
@@ -32,7 +41,7 @@ pub struct AacDecoder {
     codec: Option<Codec>,
     mime: &'static str,
     container_sample_spec: AudioSampleSpec,
-    codec_specific_data: Vec<u8>,
+    codec_specific_data: Vec<Vec<u8>>,
     requested_float_samples: bool,
     codec_specific_data_should_be_resubmitted: bool,
     output_sample_spec: Option<AudioSampleSpec>,
@@ -92,20 +101,33 @@ fn copy_codec_specific_data(codec_specific_data: &[u8]) -> Result<Vec<u8>> {
     Ok(copy)
 }
 
+fn copy_codec_specific_data_buffers(buffers: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
+    if buffers.is_empty() {
+        return Err(MediaCodecError::not_implemented(
+            "MediaCodec cannot decode without codec-specific data",
+        ));
+    }
+    buffers.iter().map(|buffer| copy_codec_specific_data(buffer)).collect()
+}
+
 impl AacDecoder {
     /// Creates and starts an AAC decoder. `audio_specific_config` is the AudioSpecificConfig (for example the ESDS
     /// DecoderSpecificInfo); raw AAC frames without ADTS are then passed to [`Self::queue`].
     pub fn new(sample_rate: u32, channel_count: u8, audio_specific_config: &[u8]) -> Result<Self> {
         let container_sample_spec = AudioSampleSpec::new(sample_rate, channel_count)?;
-        Self::new_with_codec_specific_data(MIME_AAC, container_sample_spec, audio_specific_config)
+        Self::new_with_codec_specific_data_buffers(
+            MIME_AAC,
+            container_sample_spec,
+            &[audio_specific_config],
+        )
     }
 
-    fn new_with_codec_specific_data(
+    fn new_with_codec_specific_data_buffers(
         mime: &'static str,
         container_sample_spec: AudioSampleSpec,
-        codec_specific_data: &[u8],
+        codec_specific_data: &[&[u8]],
     ) -> Result<Self> {
-        let codec_specific_data = copy_codec_specific_data(codec_specific_data)?;
+        let codec_specific_data = copy_codec_specific_data_buffers(codec_specific_data)?;
         let mut decoder = Self {
             codec: None,
             mime,
@@ -135,8 +157,11 @@ impl AacDecoder {
         if request_float_samples {
             format.set_i32("pcm-encoding", ENCODING_PCM_FLOAT);
         }
-        // NDK copies the AudioSpecificConfig into csd-0.
-        format.set_csd(0, &self.codec_specific_data)?;
+        // NDK copies each codec-specific buffer into csd-0, csd-1, ...; AAC has one (AudioSpecificConfig), while
+        // Opus needs all three (OpusHead, codec delay in ns, seek pre-roll in ns).
+        for (index, data) in self.codec_specific_data.iter().enumerate() {
+            format.set_csd(index, data)?;
+        }
         codec.configure(&format)?;
         codec.start()?;
         Ok(codec)
@@ -158,10 +183,14 @@ impl AacDecoder {
     /// codec rather than continuing to emit samples under the old configuration.
     pub fn reconfigure(&mut self, audio_specific_config: &[u8]) -> Result<()> {
         let replacement = copy_codec_specific_data(audio_specific_config)?;
-        self.reconfigure_prepared(self.container_sample_spec, replacement)
+        self.reconfigure_prepared(self.container_sample_spec, vec![replacement])
     }
 
-    fn reconfigure_prepared(&mut self, container_sample_spec: AudioSampleSpec, replacement: Vec<u8>) -> Result<()> {
+    fn reconfigure_prepared(
+        &mut self,
+        container_sample_spec: AudioSampleSpec,
+        replacement: Vec<Vec<u8>>,
+    ) -> Result<()> {
         if replacement == self.codec_specific_data && container_sample_spec == self.container_sample_spec {
             return Ok(());
         }
@@ -247,9 +276,12 @@ impl AacDecoder {
             return Ok(());
         }
         self.codec_specific_data_should_be_resubmitted = false;
-        let data = self.codec_specific_data.clone();
-        // A flush may drop codec-specific data; put the AudioSpecificConfig back as a codec-config input buffer.
-        self.queue_input_buffer(&data, 0, BUFFER_FLAG_CODEC_CONFIG)
+        let buffers = self.codec_specific_data.clone();
+        // A flush may drop codec-specific data; put the configured buffers back as codec-config input buffers.
+        for data in &buffers {
+            self.queue_input_buffer(data, 0, BUFFER_FLAG_CODEC_CONFIG)?;
+        }
+        Ok(())
     }
 
     /// Queues one raw AAC access unit with its presentation timestamp in microseconds.
@@ -421,6 +453,15 @@ mod tests {
         );
         let asc = [0x12, 0x10, 0x56, 0xE5, 0x00];
         assert_eq!(copy_codec_specific_data(&asc).unwrap(), asc);
+        let buffers: [&[u8]; 3] = [&[1, 2], &[3], &[4, 5, 6]];
+        assert_eq!(
+            copy_codec_specific_data_buffers(&buffers).unwrap(),
+            vec![vec![1, 2], vec![3], vec![4, 5, 6]]
+        );
+        assert_eq!(
+            copy_codec_specific_data_buffers(&[]).unwrap_err().category(),
+            ErrorCategory::NotImplemented
+        );
     }
 
     #[test]
@@ -478,6 +519,7 @@ mod tests {
     fn opus_media_format_description_keeps_the_whole_opus_head_in_csd0() {
         let head = parse_opus_head(&OPUS_HEAD_48K_STEREO).expect("stereo OpusHead");
         assert_eq!(head.csd(), &OPUS_HEAD_48K_STEREO[..]);
+        assert_eq!(head.pre_skip, 384);
         assert!(head.channel_mapping.is_none());
         let spec = opus_media_format_description(&head, false);
         assert_eq!(spec.mime, MIME_OPUS);
@@ -486,6 +528,21 @@ mod tests {
         assert_eq!(spec.channel_count, 2);
         assert_eq!(spec.csd_0, OPUS_HEAD_48K_STEREO.to_vec());
         assert_eq!(spec.csd_0.len(), 19);
+        // csd-1: 384 samples at 48 kHz = 8,000,000 ns, eight bytes in native byte order.
+        assert_eq!(spec.csd_1.len(), 8);
+        assert_eq!(spec.csd_1, 8_000_000u64.to_ne_bytes());
+        assert_eq!(u64::from_ne_bytes(spec.csd_1), 8_000_000);
+        // csd-2: 80 ms seek pre-roll = 80,000,000 ns, eight bytes in native byte order.
+        assert_eq!(spec.csd_2.len(), 8);
+        assert_eq!(spec.csd_2, 80_000_000u64.to_ne_bytes());
+        assert_eq!(u64::from_ne_bytes(spec.csd_2), 80_000_000);
+        assert_eq!(OPUS_SEEK_PREROLL_NS, 80_000_000);
+        #[cfg(target_endian = "little")]
+        {
+            // aarch64/x86-64: little-endian u64 (AOSP writes int64_t/uint64_t in native order).
+            assert_eq!(spec.csd_1, [0x00, 0x12, 0x7A, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            assert_eq!(spec.csd_2, [0x00, 0xB4, 0xC4, 0x04, 0x00, 0x00, 0x00, 0x00]);
+        }
         assert_eq!(spec.pcm_encoding, None);
         let float = opus_media_format_description(&head, true);
         assert_eq!(float.pcm_encoding, Some(ENCODING_PCM_FLOAT));
@@ -497,6 +554,33 @@ mod tests {
         assert_eq!(opus_media_format_description(&head, false).sample_rate, 48_000);
         // On a non-Android host the real NDK Format cannot be created; that is the only failure.
         let error = opus_media_format(&head, false).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+    }
+
+    #[test]
+    fn opus_codec_delay_is_pre_skip_samples_in_nanoseconds() {
+        // AOSP MyOpusExtractor::verifyOpusHeader: pre_skip * 1_000_000_000ll / 48000.
+        assert_eq!(opus_codec_delay_ns(312), 6_500_000);
+        assert_eq!(opus_codec_delay_ns(384), 8_000_000);
+        assert_eq!(opus_codec_delay_ns(0), 0);
+        // Integer division truncates, exactly like the AOSP C++ expression.
+        assert_eq!(opus_codec_delay_ns(1), 20_833);
+        let mut head_with_pre_skip_312 = OPUS_HEAD_48K_STEREO;
+        head_with_pre_skip_312[10..12].copy_from_slice(&312u16.to_le_bytes());
+        let head = parse_opus_head(&head_with_pre_skip_312).expect("pre-skip 312");
+        assert_eq!(head.pre_skip, 312);
+        let spec = opus_media_format_description(&head, false);
+        assert_eq!(spec.csd_1, 6_500_000u64.to_ne_bytes());
+        assert_eq!(spec.csd_1.len(), 8);
+        assert_eq!(u64::from_ne_bytes(spec.csd_1), 6_500_000);
+        assert_eq!(spec.csd_2, 80_000_000u64.to_ne_bytes());
+        assert_eq!(spec.csd_0, head_with_pre_skip_312.to_vec());
+        let error = opus_media_format(&head, false).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+        let error = match OpusDecoder::new(&head_with_pre_skip_312) {
+            Ok(_) => panic!("host must not create an Android codec"),
+            Err(error) => error,
+        };
         assert_eq!(error.category(), ErrorCategory::NotImplemented);
     }
 
@@ -515,6 +599,8 @@ mod tests {
         assert_eq!(spec.sample_rate, 48_000);
         assert_eq!(spec.channel_count, 4);
         assert_eq!(spec.csd_0, packet.to_vec());
+        assert_eq!(spec.csd_1, 8_000_000u64.to_ne_bytes());
+        assert_eq!(spec.csd_2, 80_000_000u64.to_ne_bytes());
         // A silent mapped channel (255) is valid per RFC 7845.
         let mut with_silence = packet;
         with_silence[24] = 255;
@@ -694,28 +780,45 @@ pub struct OpusMediaFormatSpec {
     pub mime: &'static str,
     pub sample_rate: i32,
     pub channel_count: i32,
+    /// `csd-0`: the complete raw `OpusHead` packet.
     pub csd_0: Vec<u8>,
+    /// `csd-1`: pre-skip (codec delay) in nanoseconds, unsigned 64-bit native-order.
+    pub csd_1: [u8; 8],
+    /// `csd-2`: seek pre-roll in nanoseconds, unsigned 64-bit native-order.
+    pub csd_2: [u8; 8],
     pub pcm_encoding: Option<i32>,
 }
 
 /// Returns the exact values [`opus_media_format`] writes into `MediaFormat`. `sample-rate` is always
 /// [`OPUS_SAMPLE_RATE`] (48 kHz): Opus decoding is always 48 kHz and `OpusHead::input_sample_rate` is informational.
+/// The three codec-specific buffers follow Android's MediaCodec "Codec-specific Data" table for Opus:
+/// `csd-0` = raw `OpusHead`, `csd-1` = pre-skip/codec delay in nanoseconds (`pre_skip * 1e9 / 48000`, native-order
+/// `u64`; it overrides the pre-skip in `OpusHead`), `csd-2` = seek pre-roll in nanoseconds (80 ms =
+/// [`OPUS_SEEK_PREROLL_NS`], native-order `u64`). AOSP `MyOpusExtractor::verifyOpusHeader` writes exactly these
+/// three buffers, and `C2SoftOpusDec` consumes them as codec-config input buffers.
 pub fn opus_media_format_description(head: &OpusHead, request_float_samples: bool) -> OpusMediaFormatSpec {
     OpusMediaFormatSpec {
         mime: MIME_OPUS,
         sample_rate: OPUS_SAMPLE_RATE as i32,
         channel_count: i32::from(head.channel_count),
         csd_0: head.csd.clone(),
+        csd_1: opus_codec_delay_ns(head.pre_skip).to_ne_bytes(),
+        csd_2: OPUS_SEEK_PREROLL_NS.to_ne_bytes(),
         pcm_encoding: request_float_samples.then_some(ENCODING_PCM_FLOAT),
     }
 }
 
-/// Builds the `audio/opus` `MediaFormat` from an `OpusHead`: `csd-0` is the complete raw `OpusHead` packet (the
-/// identification header, including the channel mapping table for family 1), `sample-rate` is always 48000 and
-/// `channel-count` comes from the header; optionally requests float `pcm-encoding`.
+/// Builds the `audio/opus` `MediaFormat` from an `OpusHead`, with all three CSD buffers required by Android's
+/// MediaCodec Opus contract:
+/// - `csd-0` = complete raw `OpusHead` packet (including the family-1 channel mapping table);
+/// - `csd-1` = pre-skip/codec delay in nanoseconds, unsigned 64-bit native-order, computed from `pre_skip` as
+///   `pre_skip * 1_000_000_000 / 48000` (overrides the header's pre-skip);
+/// - `csd-2` = seek pre-roll in nanoseconds, unsigned 64-bit native-order (80 ms = 80,000,000 ns).
 ///
-/// The decoder does not drop `pre_skip` samples: the caller discards the first `head.pre_skip` 48 kHz sample frames
-/// after the first drain.
+/// `sample-rate` is always 48000 and `channel-count` comes from the header; optionally requests float
+/// `pcm-encoding`. AOSP's `C2SoftOpusDec` turns `csd-1` into `mSamplesToDiscard = codecDelay` and discards the
+/// codec delay itself, so the caller must not discard `pre_skip` again. Without `csd-1`/`csd-2` the same decoder
+/// treats the first two real packets as delay/pre-roll values instead.
 pub fn opus_media_format(head: &OpusHead, request_float_samples: bool) -> Result<Format> {
     let spec = opus_media_format_description(head, request_float_samples);
     let mut format = Format::new()?;
@@ -726,21 +829,28 @@ pub fn opus_media_format(head: &OpusHead, request_float_samples: bool) -> Result
         format.set_i32("pcm-encoding", pcm_encoding);
     }
     format.set_csd(0, &spec.csd_0)?;
+    format.set_csd(1, &spec.csd_1)?;
+    format.set_csd(2, &spec.csd_2)?;
     Ok(format)
 }
 
-/// High-level synchronous `audio/opus` decoder. It takes the raw `OpusHead` packet as codec-specific data and decodes
-/// raw Opus packets queued with their presentation timestamps, reusing the same owned planar-f32 PCM pipeline as
-/// [`AacDecoder`]. Opus always decodes at 48 kHz; the decoded PCM still includes the `pre_skip` samples, which the
-/// caller must discard (see [`Self::head`]).
+/// High-level synchronous `audio/opus` decoder. It configures the codec with the three Opus codec-specific buffers
+/// (`csd-0` = raw `OpusHead`, `csd-1` = codec delay in ns, `csd-2` = seek pre-roll in ns, as described on
+/// [`opus_media_format`]) and decodes raw Opus packets queued with their presentation timestamps, reusing the same
+/// owned planar-f32 PCM pipeline as [`AacDecoder`]. Opus always decodes at 48 kHz.
+///
+/// With AOSP's `C2SoftOpusDec` the codec delay from `csd-1` is converted to samples and discarded by the decoder
+/// (`mSamplesToDiscard = mCodecDelay`); the caller must NOT drop `pre_skip` samples a second time. This crate
+/// performs no extra pre-skip trimming.
 pub struct OpusDecoder {
     inner: AacDecoder,
     head: OpusHead,
 }
 
 impl OpusDecoder {
-    /// Parses `opus_head` (the raw identification header) and creates/starts the codec with the whole packet as
-    /// `csd-0`. Returns `NotImplemented` on non-Android hosts, after the header has been validated.
+    /// Parses `opus_head` (the raw identification header) and creates/starts the codec with `csd-0` = the whole packet,
+    /// `csd-1` = codec delay in ns and `csd-2` = seek pre-roll in ns. Returns `NotImplemented` on non-Android hosts,
+    /// after the header has been validated.
     pub fn new(opus_head: &[u8]) -> Result<Self> {
         Self::from_head(parse_opus_head(opus_head)?)
     }
@@ -748,7 +858,9 @@ impl OpusDecoder {
     /// Creates the decoder from an already parsed [`OpusHead`].
     pub fn from_head(head: OpusHead) -> Result<Self> {
         let container_sample_spec = AudioSampleSpec::new(OPUS_SAMPLE_RATE, head.channel_count)?;
-        let inner = AacDecoder::new_with_codec_specific_data(MIME_OPUS, container_sample_spec, head.csd())?;
+        let format = opus_media_format_description(&head, false);
+        let buffers: [&[u8]; 3] = [head.csd(), &format.csd_1, &format.csd_2];
+        let inner = AacDecoder::new_with_codec_specific_data_buffers(MIME_OPUS, container_sample_spec, &buffers)?;
         Ok(Self { inner, head })
     }
 
@@ -784,12 +896,14 @@ impl OpusDecoder {
         self.inner.signal_end_of_stream();
     }
 
-    /// Drains decoded PCM blocks. `pre_skip` samples are not removed by this method.
+    /// Drains decoded PCM blocks. With AOSP `C2SoftOpusDec` the codec delay from `csd-1` is discarded by the decoder
+    /// itself; this method performs no additional `pre_skip` trimming.
     pub fn drain(&mut self) -> Result<Vec<PcmBlock>> {
         self.inner.drain()
     }
 
-    /// Flushes the platform codec and drops queued PCM/timestamps; the OpusHead is queued again as codec-config data.
+    /// Flushes the platform codec and drops queued PCM/timestamps; the three Opus CSD buffers are queued again as
+    /// codec-config input data before the next packet.
     pub fn flush(&mut self) -> Result<()> {
         self.inner.flush()
     }
@@ -804,7 +918,9 @@ impl OpusDecoder {
     pub fn reconfigure(&mut self, opus_head: &[u8]) -> Result<()> {
         let head = parse_opus_head(opus_head)?;
         let container_sample_spec = AudioSampleSpec::new(OPUS_SAMPLE_RATE, head.channel_count)?;
-        let replacement = copy_codec_specific_data(head.csd())?;
+        let format = opus_media_format_description(&head, false);
+        let buffers: [&[u8]; 3] = [head.csd(), &format.csd_1, &format.csd_2];
+        let replacement = copy_codec_specific_data_buffers(&buffers)?;
         self.inner.reconfigure_prepared(container_sample_spec, replacement)?;
         self.head = head;
         Ok(())

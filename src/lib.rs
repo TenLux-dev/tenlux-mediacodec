@@ -12,7 +12,8 @@
 //! * [`video_decoder::VideoDecoder`] — H.264, H.265, lazily configured VP8/VP9 and AV1 decoding into owned planar
 //!   I420 frames;
 //! * [`audio_decoder::AacDecoder`] — AAC (LC/SBR/PS as supported by the platform) into owned planar f32 blocks;
-//! * [`audio_decoder::OpusDecoder`] — `audio/opus` raw packets with an `OpusHead` identification header as `csd-0`;
+//! * [`audio_decoder::OpusDecoder`] — `audio/opus` raw packets with the three Opus CSD buffers (`csd-0` =
+//!   `OpusHead`, `csd-1` = codec delay in ns, `csd-2` = seek pre-roll in ns);
 //! * [`video_config`] — self-contained H.264/H.265 configuration-record, VP8/VP9 keyframe-header and AV1 `av1C`
 //!   parsers that build the CSD buffers `MediaFormat` expects (`csd-0` is the whole box; `csd-1` holds configOBUs);
 //! * [`video_pixels`] — crop/stride/slice-height and vendor color-format aware I420 conversion;
@@ -38,8 +39,8 @@ pub mod video_decoder;
 pub mod video_pixels;
 
 pub use audio_decoder::{
-    AacDecoder, AudioDecoder, OPUS_SAMPLE_RATE, OpusChannelMapping, OpusDecoder, OpusHead, OpusMediaFormatSpec,
-    opus_media_format, opus_media_format_description, parse_opus_head,
+    AacDecoder, AudioDecoder, OPUS_SAMPLE_RATE, OPUS_SEEK_PREROLL_NS, OpusChannelMapping, OpusDecoder, OpusHead,
+    OpusMediaFormatSpec, opus_codec_delay_ns, opus_media_format, opus_media_format_description, parse_opus_head,
 };
 pub use audio_pcm::{
     AudioSampleSpec, AudioTimeline, ENCODING_PCM_16BIT, ENCODING_PCM_FLOAT, PcmBlock, PcmBuffer, PcmEncoding,

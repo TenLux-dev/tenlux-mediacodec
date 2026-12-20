@@ -1,6 +1,56 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **Opus MediaCodec codec-specific data (`csd-0`, `csd-1`, `csd-2`)** — `opus_media_format` and
+  `OpusDecoder::from_head`/`new`/`reconfigure` now configure all three buffers required by Android's MediaCodec
+  "Codec-specific Data" table for Opus (and by AOSP `MyOpusExtractor::verifyOpusHeader` / `C2SoftOpusDec`):
+  - `csd-0` = the complete raw `OpusHead` packet (19 bytes for family 0; 21 + channel count for family 1);
+  - `csd-1` = pre-skip/codec delay in nanoseconds, unsigned 64-bit native-order, computed as
+    `pre_skip * 1_000_000_000 / 48000` (the AOSP `OggExtractor.cpp` expression, integer division; it overrides the
+    pre-skip in the identification header);
+  - `csd-2` = seek pre-roll in nanoseconds, unsigned 64-bit native-order, 80,000,000 ns (80 ms; AOSP
+    `MyOpusExtractor::kOpusSeekPreRollUs = 80000` × 1000, matching RFC 7845).
+  `OpusMediaFormatSpec`/`opus_media_format_description` now carry `csd_1: [u8; 8]` and `csd_2: [u8; 8]`; new public
+  `OPUS_SEEK_PREROLL_NS` and `opus_codec_delay_ns` expose the constants/formula. `AacDecoder`'s internal
+  codec-specific-data storage was generalized from one buffer to `Vec<Vec<u8>>` (AAC still sets only `csd-0`), so
+  the shared codec lifecycle resubmits all three buffers after `flush` and recreates the codec with them on
+  `reconfigure`.
+- **Host tests for all three CSD buffers** — pre-skip 312 → `csd-1 = 6_500_000 ns`, pre-skip 384 →
+  `csd-1 = 8_000_000 ns`, `csd-2 = 80_000_000 ns`, each exactly 8 bytes, native-order `u64` (asserted as
+  little-endian on aarch64/x86-64), 80 ms seek pre-roll, boundary/truncation of the delay formula, and the
+  family-1 4-channel header keeping its full mapping table in `csd-0` while producing the same `csd-1`/`csd-2`.
+  `OpusDecoder::new` is exercised for both 312 and 384 pre-skip headers and still fails on a host only at the NDK
+  boundary (`NotImplemented`). Host `cargo test --lib` is now **46 passed** (was 45).
+
+### Docs / corrected claims
+- README and rustdoc no longer say "the decoder does not drop `pre_skip`; the caller discards it". With the three
+  CSD buffers AOSP `C2SoftOpusDec` computes `mSamplesToDiscard = mCodecDelay` from `csd-1` and discards the codec
+  delay itself; callers must **not** trim `pre_skip` a second time. The crate does no extra trimming. The old
+  caller-discard instruction only existed because alpha.2 sent `csd-0` alone: `C2SoftOpusDec` then enters its
+  legacy delay/pre-roll branch and consumes the first two real Opus packets as `int64` nanoseconds (and only
+  starts decoding afterwards with garbage `mSamplesToDiscard`) — this is the bug fixed above. Note the table
+  contract is the AOSP C2 behaviour; OEM/vendor decoders that ignore `csd-1` were not tested here.
+- `0.2.0-alpha.2` entry annotated with the missing `csd-1`/`csd-2` known issue; its incorrect "caller discards
+  `pre_skip`" limit is superseded by this Unreleased fix.
+- Historical `0.2.0-alpha.1` entry: the false claim that "AOSP does not ship those decoders" for MP3/FLAC/Vorbis
+  was removed. AOSP does ship Codec2 software decoders for MP3, FLAC, Vorbis, Opus and others; only this crate
+  did not implement them at that time (Theora video is still out of scope).
+
+### Limits / not claimed
+- No physical-device validation of the corrected Opus CSD ordering/values (host tests + `aarch64-linux-android`
+  compile check only); Moto was not touched. The exact bytes follow the AOSP `android12-release` sources.
+- Opus: raw `OpusHead` packet input only; ISOBMFF `dOps` has a different layout and is not parsed; mapping
+  families 0 and 1 only (version 1, 1..8 channels), family >1 `NotImplemented`; no Ogg/WebM demuxer; always
+  48 kHz output; no extra `pre_skip` trimming (AOSP C2 does it from `csd-1`).
+- VP8, AV1 and all other alpha.2 limitations are unchanged (AV1 8-bit 4:2:0 parser/CSD only; no device tests).
+
 ## [0.2.0-alpha.2] — 2026-12-21
+
+> Known issue in this published alpha: Opus set only `csd-0`; `csd-1` (codec delay/pre-skip in ns) and `csd-2`
+> (seek pre-roll in ns) were missing, so AOSP `C2SoftOpusDec` misread the first two real packets and the
+> "caller discards pre_skip" note below was wrong for AOSP C2. Fixed in Unreleased above.
 
 ### Fixed
 - **VP8 lazy decode path** — `VideoDecoder::new(VideoCodec::Vp8, ..)` now takes the same lazy path as VP9: no
@@ -16,7 +66,8 @@
   mapping family 0, 21 + channel count for family 1, including the channel mapping table) as its documentation
   promised, instead of only the two `pre_skip` bytes. `sample-rate` is always 48000 (the `OpusHead` input rate is
   informational), `channel-count` comes from the header, and float `pcm-encoding` is optional.
-  `opus_media_format_description` exposes the exact NDK-independent fields for host tests.
+  `opus_media_format_description` exposes the exact NDK-independent fields for host tests. (`csd-1`/`csd-2` were
+  still missing in this alpha — see the known issue and Unreleased above.)
 - **Opus mapping family 1** — `parse_opus_head` now parses the stream count, coupled count and channel mapping
   table, validates non-zero streams, coupled <= streams, streams + coupled == channel count, and mapping entries
   below streams + coupled or `255` (silent). Family 0 enforces mono/stereo; truncated tables are rejected; families
@@ -34,8 +85,9 @@
   check only. Moto was not touched.
 - Opus: raw `OpusHead` packet input only (Ogg `OpusHead` / Matroska-WebM `CodecPrivate`); ISOBMFF `dOps` has a
   different layout and is not parsed. Mapping families 0 and 1 only (version 1 only, 1..8 channels); family >1 is
-  `NotImplemented`. No Ogg/WebM demuxing. Decoding is always 48 kHz. `pre_skip` samples are not trimmed by the
-  crate; the caller discards the first `head.pre_skip` 48 kHz sample frames after the first drain.
+  `NotImplemented`. No Ogg/WebM demuxing. Decoding is always 48 kHz. Alpha.2 set only `csd-0`; the
+  caller-discard-`pre_skip` instruction in this historical entry was a consequence of that missing CSD and is not
+  valid for AOSP C2 once `csd-1`/`csd-2` are supplied (see Unreleased).
 - VP8: lazy keyframe-header path only (width/height are read from the first keyframe); no CSD; expects the
   8-bit 4:2:0 output that MediaCodec exposes as I420/NV12-like; device not tested.
 - AV1: 8-bit 4:2:0 `av1C` parser/CSD builder and decode path only; width/height are unknown until the codec
@@ -76,8 +128,9 @@
 
 ### Not promised / unchanged
 - H.264/H.265/VP9/AAC API and their host tests were untouched (38/38 pass; 6 new tests additive).
-- No MP3/FLAC/Vorbis/Theora paths: AOSP does not ship those decoders, and the FFmpeg fallback stays out of this
-  crate.
+- No MP3/FLAC/Vorbis/Theora paths in this crate (the FFmpeg fallback stays out of this crate). AOSP's Codec2 does
+  ship software decoders for MP3, FLAC, Vorbis and Opus; those codecs were simply not implemented here in this
+  alpha. Theora video is not part of the AOSP codec2 soft-decoder set.
 - Still alpha, still not validated on a physical device; still engine-agnostic with no Ladybird dependency.
 
 ## [0.1.0-alpha.1] — 2026-12-20
