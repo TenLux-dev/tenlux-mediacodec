@@ -14,7 +14,7 @@ description = "Engine-agnostic synchronous Android MediaCodec decoder core for H
 repository = "https://github.com/TenLux-dev/tenlux-mediacodec"
 readme = "README.md"
 keywords = ["android", "mediacodec", "decoder", "h264", "aac"]
-categories = ["multimedia::codecs", "api-bindings"]
+categories = ["multimedia", "api-bindings"]
 include = ["/src", "/examples", "/README.md", "/LICENSE", "/Cargo.toml"]
 
 [target.'cfg(target_os = "android")'.dependencies]
