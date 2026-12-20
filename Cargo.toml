@@ -13,7 +13,7 @@ authors = ["TenLux"]
 description = "Engine-agnostic synchronous Android MediaCodec decoder core for H.264/H.265/VP8/VP9/AV1 and AAC/Opus"
 repository = "https://github.com/TenLux-dev/tenlux-mediacodec"
 readme = "README.md"
-keywords = ["android", "mediacodec", "decoder", "h264", "h265", "vp8", "vp9", "av1", "aac", "opus"]
+keywords = ["android", "mediacodec", "decoder", "av1", "opus"]
 categories = ["multimedia", "api-bindings"]
 include = ["/src", "/examples", "/README.md", "/LICENSE", "/Cargo.toml"]
 
