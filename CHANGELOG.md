@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0-alpha.2] — 2026-12-21
 
 ### Fixed
 - **VP8 lazy decode path** — `VideoDecoder::new(VideoCodec::Vp8, ..)` now takes the same lazy path as VP9: no
