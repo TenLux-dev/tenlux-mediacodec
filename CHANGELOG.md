@@ -118,7 +118,7 @@
   starts decoding afterwards with garbage `mSamplesToDiscard`) — this is the bug fixed above. Note the table
   contract is the AOSP C2 behaviour; OEM/vendor decoders that ignore `csd-1` were not tested here.
 - `0.2.0-alpha.2` entry annotated with the missing `csd-1`/`csd-2` known issue; its incorrect "caller discards
-  `pre_skip`" limit is superseded by this Unreleased fix.
+  `pre_skip`" limit is superseded by the 0.3.0-alpha.1 fix.
 - Historical `0.2.0-alpha.1` entry: the false claim that "AOSP does not ship those decoders" for MP3/FLAC/Vorbis
   was removed. AOSP does ship Codec2 software decoders for MP3, FLAC, Vorbis, Opus and others; only this crate
   did not implement them at that time (Theora video is still out of scope).
