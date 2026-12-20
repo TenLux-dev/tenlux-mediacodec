@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0-alpha.1] — 2026-12-21
 
 ### Added
 - **FLAC (`audio/flac`)** — `FlacStreamInfo`/`parse_flac_stream_info` parse a 34-byte STREAMINFO payload;
@@ -64,7 +64,7 @@
   signature changed.
 - **Docs** — README gained an audio-codec table (MIME, API, CSD, input per `queue` call, output), FLAC/MP3/AMR
   sections, examples and honest limits; header/test count updated to 57. Cargo description mentions the new
-  audio codecs. Version stays `0.2.0-alpha.3` (not bumped, not published).
+  audio codecs. Released as `0.3.0-alpha.1` (2026-12-21).
 
 ### Limits / not claimed
 - **No physical-device testing** of FLAC, MP3, AMR-NB or AMR-WB: host tests and `cargo check --lib --target
