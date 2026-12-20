@@ -706,10 +706,15 @@ pub fn mp3_media_format(header: &Mp3FrameHeader) -> Result<Format> {
 ///
 /// Each [`Self::queue`] call must contain exactly one whole MPEG audio frame starting with its 4-byte header.
 /// ID3v1/v2, APE tags, junk before the sync word and container framing are not handled; the demuxer must strip
-/// them and pass clean frames. AOSP's soft decoder subtracts its 529-sample decoder delay from the first output
-/// and appends 529 zero samples at end of stream itself; this crate does no extra gapless trimming and vendor
-/// decoders (for example `OMX.MTK.AUDIO.DECODER.MP3`, which ranks ahead of the AOSP soft decoder on Moto G60s) may
-/// compensate differently.
+/// them and pass clean frames.
+///
+/// Gapless/decoder-delay handling is **per decoder**, and this crate does no extra trimming or compensation.
+/// AOSP's soft MP3 decoder subtracts its 529-sample decoder delay from the first output and appends 529 zero
+/// samples at end of stream itself. On the Moto G60s the platform selects the vendor `OMX.MTK.AUDIO.DECODER.MP3`
+/// (rank 6, ahead of the AOSP soft decoder's rank 8); M8 showed that this vendor decoder compensated the
+/// 529-sample delay itself: a 43-frame MPEG-1 Layer III 48 kHz stream expecting 49536 samples decoded to 49007 =
+/// 49536 - 529 samples. Do not apply another 529-sample trim on top, and do not assume the same output count on a
+/// device that uses a different MP3 decoder (e.g. AOSP soft).
 pub struct Mp3Decoder {
     inner: AacDecoder,
 }

@@ -384,15 +384,21 @@ pub fn vorbis_media_format(configuration: &VorbisConfiguration) -> Result<Format
 pub enum VorbisBufferPolicy {
     /// Append a native-endian `int32_t` `-1` (`0xFFFFFFFF` on little-endian ABIs): AOSP `C2SoftVorbisDec` reads the
     /// last four bytes of every audio buffer as `numPageFrames` and `-1` means "do not limit". This is the
-    /// [`VorbisDecoder`] default because the crate targets AOSP's soft decoder.
+    /// [`VorbisDecoder`] default because the crate targets AOSP's soft decoder, and it is the only policy verified
+    /// to decode the M8 stream fully on the Moto G60s (`c2.android.vorbis.decoder`: 48704 samples, expected
+    /// 48704). See the other variants for why they must not be used on AOSP C2.
     #[default]
     AospNumPageFramesMinusOne,
-    /// Append nothing: the raw audio packet is queued as-is. Use this for vendor decoders that do not implement the
-    /// AOSP C2 `numPageFrames` trailer.
+    /// Append nothing: the raw audio packet is queued as-is. **Not for AOSP C2.** On the Moto G60s
+    /// `c2.android.vorbis.decoder` reads the last four payload bytes as `numPageFrames` and stops early without an
+    /// NDK error (M8 `vorbis_none`: 10 blocks, 18766 samples instead of ~48800, premature EOS). Intended for
+    /// vendor/other environments whose decoder does not require the AOSP C2 trailer and accepts raw packets.
     None,
-    /// Append `value` as a native-endian `int32_t` `numPageFrames`. For AOSP C2 a non-negative value bounds the
-    /// frames the decoder may emit from the buffer; the exact acceptable values depend on Ogg page framing, which
-    /// this crate does not parse.
+    /// Append `value` as a native-endian `int32_t` `numPageFrames`. **Not for AOSP C2.** On the Moto G60s
+    /// `c2.android.vorbis.decoder` `Value(1)` produced one block / 48 samples and a premature EOS (M8
+    /// `vorbis_value1`), again without any NDK error. For AOSP C2 a non-negative value bounds the frames the
+    /// decoder may emit from the buffer, and the correct value depends on Ogg page framing, which this crate does
+    /// not parse. Intended for vendor/other environments that expect a specific trailer value.
     Value(i32),
 }
 
@@ -479,8 +485,11 @@ fn validate_vorbis_audio_packet(data: &[u8]) -> Result<()> {
 /// [`VorbisBufferPolicy::Value`], or [`Self::queue_with_suffix`] / [`Self::queue_with_transform`] for arbitrary
 /// custom trailer bytes. Trailer bytes are appended only to audio payloads, never to CSD or the empty EOS buffer.
 ///
-/// No physical-device validation has been done; AOSP C2's trailer is an implementation detail, not part of the
-/// documented MediaCodec CSD table, and vendor decoders may differ.
+/// Device-verified on the Moto G60s with AOSP `c2.android.vorbis.decoder` (M8): the default policy decoded the
+/// test stream fully (48704 samples, 24 blocks). `None` and `Value(1)` are **not** usable on AOSP C2 there: they
+/// produced truncated output (18766 and 48 samples) with a premature EOS and no NDK error. AOSP C2's trailer is
+/// an implementation detail, not part of the documented MediaCodec CSD table; vendor/other decoders that do not
+/// read a trailer may use `None`, and ones with another convention may use `Value`/custom suffixes.
 pub struct VorbisDecoder {
     inner: AacDecoder,
     configuration: VorbisConfiguration,

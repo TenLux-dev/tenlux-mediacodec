@@ -1,8 +1,125 @@
 # Changelog
 
+## [0.5.0-alpha.2] — 2026-12-21
+
+> Prepared as `0.5.0-alpha.2` (2026-12-21) after the M8 device run of `0.5.0-alpha.1` on a Moto G60s
+> (`M8-DEVICE-TEST-050.md`). Host-tested, Android-compiled and the AV1 fix was re-run on the same Moto G60s in
+> M10: both high-level AV1 constructors decoded 10/10 frames at 320x240 through `c2.android.av1-dav1d.decoder`
+> (see "Device verification" below). Not published yet. No API was removed; existing signatures are unchanged and
+> six host tests were added (87 -> 93).
+
+### Fixed
+- **AV1 high-level configure sent `width=0, height=0`.** On the Moto G60s, `VideoDecoder::new(Av1, av1C)` produced
+  a `MediaFormat` with 0x0 dimensions and `c2.android.av1-dav1d.decoder` answered `configure: err(-22)` (EINVAL,
+  0 frames), while the same 10-sample 320x240 stream decoded 10/10 through `ffi` with explicit dimensions. AV1
+  now gets real dimensions before any NDK call:
+  - `parse_av1_sequence_header` parses an AV1 Sequence Header OBU payload up to
+    `max_frame_width_minus_1`/`max_frame_height_minus_1` (also `profile`, `still_picture`,
+    `reduced_still_picture_header`); `Av1SequenceHeader` holds the result. It walks timing-info, decoder-model and
+    operating-point fields structurally and returns `Corrupted` for truncated/overlong headers.
+  - `av1_sequence_header_from_obus(data)` walks an OBU sequence (`av1C` `configOBUs` or a temporal unit / first
+    frame) with sized/unsized, extension-byte and non-sequence OBUs handled, and returns the first Sequence
+    Header OBU (`Ok(None)` if there is none). `av1_configuration_from_codec_configuration` uses it on
+    `configOBUs`: the real M8 `av1C` now yields `coded_size = display_size = 320x240`; a record without a sequence
+    header keeps 0x0 and is not silently given bogus dimensions.
+  - `VideoConfig::with_dimensions(width, height)` returns a config with explicit positive coded/display
+    dimensions (`Invalid` for zero or values beyond `i32::MAX`). `VideoDecoder::new_with_dimensions(codec,
+    init_data, width, height)` and `VideoDecoder::reconfigure_with_dimensions(init_data, width, height)` build or
+    rebuild with explicit dimensions (AV1 track size from the container, or an H.264/H.265/MPEG-4 override).
+    They return `Invalid` for lazily configured VP8/VP9/H.263 and before NDK for bad dimensions.
+  - `video_configure_plan(&VideoConfig) -> Result<FormatPlan>` is the pure, host-testable `MediaFormat` plan the
+    decoder writes. `VideoDecoder::create_codec` now builds exactly this plan through `VideoFormatSpec` and
+    rejects an AV1 config with unknown/0x0 dimensions with `Invalid` and an actionable message (mentions
+    `new_with_dimensions`, `VideoConfig::with_dimensions` and the Sequence Header OBU) **before** creating or
+    configuring a codec. `VideoDecoder::new(Av1, av1C)` with a sequence header in `configOBUs` works unchanged;
+    with no sequence header it now returns that `Invalid` hint instead of EINVAL from MediaCodec. A 0x0 format is
+    never sent to MediaCodec for AV1. MPEG-4 VOS-only 0x0 configs keep their previous behaviour (not changed).
+- **`av1C` `configOBUs` were parsed as leb128 length + data.** `AV1CodecConfigurationRecord.configOBUs` is simply
+  the remaining bytes of the record (a sequence of OBUs, no outer length prefix). `parse_av1_codec_configuration`
+  now sets `config_obus = data[cursor..].to_vec()` for version 1 (after the 4-byte fixed header and optional
+  `initial_presentation_delay` byte). On the real 17-byte M8 `av1C` (`81 00 0c 00 0a 0b 000000043cffbcdaf90040`)
+  `csd-1` is now the exact 13 bytes `0a 0b 00 00 00 04 3c ff bc da f9 00 40` (OBU header 0x0a + size 0x0b +
+  11-byte sequence header) instead of the garbage 10 bytes `0b 00 00 00 04 3c ff bc da f9`; `csd-0` stays the
+  full `av1C` and `csd-1` is omitted when there are no `configOBUs`. Records shorter than 4 bytes, without the
+  marker bit, with version > 1 or with the delay flag set but no delay byte are rejected; malformed/truncated OBUs
+  in `configOBUs` are `Corrupted` when building the `VideoConfig`.
+- **Docs corrected to the M8 device facts** (README + rustdoc):
+  - **Vorbis on AOSP C2**: `VorbisBufferPolicy::AospNumPageFramesMinusOne` (`int32 -1`) is the only policy
+    verified to decode fully on the Moto G60s `c2.android.vorbis.decoder` (48704 samples, 24 blocks). `None` and
+    `Value(1)` truncate without an NDK error (18766 samples / 10 blocks and 48 samples / 1 block, premature EOS)
+    and are documented as not for AOSP C2 — only for vendor/other environments whose decoder does not require the
+    trailer. The default is unchanged.
+  - **Opus `csd-1`**: it is `pre_skip * 1_000_000_000 / 48000`, not a constant `8_000_000`. `8_000_000` is only
+    what `pre_skip = 384` yields; the real libopus stream (`pre_skip = 312`) gets `6_500_000`. Both were decoded
+    correctly on the Moto (48576 = 51×960 − 384 and 48648 = 51×960 − 312 samples); `csd-2` stays `80_000_000`.
+    README/CHANGELOG/rustdoc no longer imply `csd-1` is always 8_000_000.
+  - **MP3 gapless is per decoder**: on the Moto the platform selected vendor `OMX.MTK.AUDIO.DECODER.MP3`
+    (rank 6), which compensated the 529-sample delay itself: 49007 = 49536 − 529 samples from a 43-frame MPEG-1
+    Layer III 48 kHz stream. AOSP's soft decoder subtracts 529 from the first output and appends 529 zeros at EOS
+    itself. The crate does no extra trim; do not subtract 529 again on top, and expect decoder-specific counts.
+  - README status now records the M8 device run of `0.5.0-alpha.1` (10 of 11 requested codecs decoded real
+    streams through the public API plus an H.264 control; AV1 high-level was the one failure) and the M10 repeat
+    of `0.5.0-alpha.2` on the same Moto where both AV1 high-level constructors passed 10/10 frames.
+
+### Added (tests, API re-exports)
+- Re-exported from the crate root: `Av1SequenceHeader`, `parse_av1_sequence_header`,
+  `av1_sequence_header_from_obus`, `video_configure_plan`; `VideoConfig::with_dimensions`,
+  `VideoDecoder::new_with_dimensions`, `VideoDecoder::reconfigure_with_dimensions`.
+- 6 new host tests (87 -> **93 passed, 0 failed**):
+  - `video_config`: real 17-byte `av1C` gives the exact 13-byte `configOBUs`/`csd-1` and 320x240 from the
+    sequence header; empty vs metadata-only `configOBUs` keep csd-1/unknown size and `with_dimensions` validation;
+    truncated/unmarked/version-2/delay-truncated records and malformed OBUs in `configOBUs` (missing size,
+    truncated payload, cut sequence header, forbidden bit, overlong leb128) are rejected as `Corrupted`;
+    sequence-header parser covers the real 320x240 header, temporal-delimiter skipping, no-sequence `None`, the
+    `reduced_still_picture_header` branch (128x96 synthetic) and no-panic/Corrupted prefixes. The old test that
+    enshrined the wrong leb128-prefixed `configOBUs` format was replaced.
+  - `video_decoder`: `av1_configure_plan_carries_parsed_dimensions_and_config_obus_as_csd` asserts the plan's
+    `width=320`, `height=240`, `csd-0` = 17-byte `av1C`, `csd-1` = 13-byte `configOBUs` and the same fields in a
+    `FormatRecorder` via the `FormatSink` path `create_codec` uses;
+    `av1_unknown_size_is_rejected_before_ndk_and_explicit_dimensions_fill_the_plan` checks `Invalid` + hint for
+    0x0, that explicit dimensions give the 320x240 plan and reach only the host NDK boundary (`NotImplemented`),
+    and that invalid dimensions are rejected; `new_with_dimensions_overrides_parsed_size_and_rejects_lazy_codecs`
+    checks the override on H.264 (1920x1088 -> 1280x720) and `Invalid` for VP8/VP9/H.263.
+- No other public signatures changed; all 87 prior tests remain green.
+
+### Device verification (M10 repeat, Moto G60s `ZY22DZVLMC`, Android 12 / SDK 31)
+- The M8 harness was copied to `_work/release-032/devicetest-m10-av1/harness`, switched to a path dependency on
+  this branch (`tenlux-mediacodec 0.5.0-alpha.2`), rebuilt for `aarch64-linux-android` (NDK r29, API 31), pushed
+  to `/data/local/tmp/m8` and run on the same Moto G60s:
+  - `av1` — `VideoDecoder::new(VideoCodec::Av1, av1C)` with the real 17-byte record
+    (`81000c000a0b000000043cffbcdaf90040`): **PASS**, 10/10 frames, dims `{(320, 240)}`, 10 × 115200 = 1152000
+    bytes, `bad_layout=0`, PTS 0..900000, `c2.android.av1-dav1d.decoder` (`dav1d 1.5.0-120-gc83cabaf`), ~295 ms.
+    This is the same call that failed in M8 with `configure: err(-22)` / 0 frames. Logcat: 0 FATAL/ANR/tombstone,
+    no `configure: err` / MediaCodec errors.
+  - `av1_explicit_dimensions` — header-only 4-byte `av1C` (`81000c00`, no `configOBUs`/sequence header): plain
+    `VideoDecoder::new(Av1, ...)` returned `Invalid` with the `new_with_dimensions` hint on-device (not EINVAL
+    from MediaCodec); `VideoDecoder::new_with_dimensions(Av1, &header_only, 320, 240)` then **PASSED** 10/10
+    frames, same dims/bytes/PTS/component as above.
+  - `probe` — PASS, all 12 MIMEs available.
+- Artifacts: `_work/release-032/devicetest-m10-av1/` (`harness/`, `bin/tenlux-m8-harness`, `logs/*.out|*.logcat`,
+  `scripts/run.sh`). Moto restored afterwards: `am force-stop tech.tenlux.ladybird`, HOME, `rm -rf
+  /data/local/tmp/m8`, `adb reverse/forward` empty, launcher on top, official Limes 0.4.3 (vc33) still installed
+  and not running.
+
+### Limits / not claimed
+- Verification for this change: `cargo test --lib` (93), `cargo clippy --all-targets -- -D warnings`, `cargo check
+  --lib --target aarch64-linux-android`, plus the AV1-only M10 device repeat above. The other codec device facts
+  belong to the `0.5.0-alpha.1` M8 run; this `0.5.0-alpha.2` build was not run across AAC/Opus/FLAC/MP3/AMR/Vorbis
+  /VP8/H.263/MPEG-4/H.264 again (only AV1 code and docs changed since alpha.1).
+- AV1 stays 8-bit 4:2:0 only; the sequence-header parser stops after the dimensions and does not validate the
+  rest of the header, and it is only used to fill the configure size (in-band sequence-header changes are not
+  detected; use `reconfigure_with_dimensions`). `new_with_dimensions` applies to H.264/H.265/AV1/MPEG-4 only.
+  The M10 repeat used the same 320x240 FFmpeg/libaom stream on one device (`c2.android.av1-dav1d.decoder`);
+  other resolutions/encoders and the second AV1 decoder (`c2.android.av1.decoder`, GAV1) were not tested.
+- `0.5.0-alpha.2` was not published/pushed from this branch; the lead publishes in M9.
+
 ## [0.5.0-alpha.1] — 2026-12-21
 
-> Released as `0.5.0-alpha.1` (2026-12-21). Host-tested only; no device run.
+> Released as `0.5.0-alpha.1` (2026-12-21). Host-tested at release; no device run then. **Later M8 device run
+> (Moto G60s):** 10 of 11 requested codecs decoded real streams through the public API (plus H.264 control);
+> high-level AV1 failed on the `width=0,height=0` configure and the `av1C` `configOBUs` parser was wrong — both
+> fixed in `0.5.0-alpha.2`. The Vorbis/Opus/MP3 device findings from that run are recorded there and in
+> `M8-DEVICE-TEST-050.md`; "No physical-device testing" notes below describe the state at the alpha.1 release.
 
 ### Added
 - **Vorbis (`audio/vorbis`)** — `AudioCodec::Vorbis` and `MIME_VORBIS`, availability through

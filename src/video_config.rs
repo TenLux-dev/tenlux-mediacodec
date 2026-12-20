@@ -118,6 +118,29 @@ pub struct VideoConfig {
     pub color_metadata: ColorMetadata,
 }
 
+impl VideoConfig {
+    /// Returns the same configuration with explicit coded and display dimensions, for example the AV1 track size
+    /// from the container when the `av1C` `configOBUs` carry no sequence header (or to override a parsed size with
+    /// the container's). Both dimensions must be positive and fit `MediaFormat`'s signed 32-bit `width`/`height`;
+    /// otherwise this returns `Invalid` (MediaCodec rejects a 0x0 AV1 format with EINVAL).
+    pub fn with_dimensions(mut self, width: u32, height: u32) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(MediaCodecError::invalid(format!(
+                "VideoConfig dimensions {width}x{height} must be positive"
+            )));
+        }
+        if width > i32::MAX as u32 || height > i32::MAX as u32 {
+            return Err(MediaCodecError::invalid(format!(
+                "VideoConfig dimensions {width}x{height} do not fit MediaFormat"
+            )));
+        }
+        let size = Size::new(width, height);
+        self.coded_size = size;
+        self.display_size = size;
+        Ok(self)
+    }
+}
+
 fn annex_b_concat(nal_units: &[&[u8]]) -> Vec<u8> {
     let capacity = nal_units.iter().fold(0usize, |total, nal| {
         total.saturating_add(nal.len()).saturating_add(ANNEX_B_START_CODE.len())
@@ -2122,9 +2145,183 @@ pub struct Av1CodecConfiguration {
     pub config_obus: Vec<u8>,
 }
 
+/// Dimensions and profile parsed from an AV1 Sequence Header OBU (`OBU_SEQUENCE_HEADER`, type 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Av1SequenceHeader {
+    pub profile: u8,
+    pub still_picture: bool,
+    pub reduced_still_picture_header: bool,
+    /// `max_frame_width_minus_1 + 1` from the sequence header.
+    pub width: u32,
+    /// `max_frame_height_minus_1 + 1` from the sequence header.
+    pub height: u32,
+}
+
+const AV1_OBU_SEQUENCE_HEADER: u8 = 1;
+
+fn av1_read_leb128(data: &[u8]) -> Option<(u64, usize)> {
+    let mut value = 0u64;
+    for index in 0..8 {
+        let &byte = data.get(index)?;
+        value |= u64::from(byte & 0x7F) << (7 * index);
+        if byte & 0x80 == 0 {
+            return Some((value, index + 1));
+        }
+    }
+    None
+}
+
+fn av1_read_uvlc(reader: &mut BitReader<'_>) -> Result<u64> {
+    let mut leading_zeros = 0u32;
+    while !reader.read_bit() {
+        if reader.has_overrun() {
+            return Err(MediaCodecError::corrupted("AV1 sequence header timing info is truncated"));
+        }
+        leading_zeros += 1;
+        if leading_zeros >= 32 {
+            return Err(MediaCodecError::corrupted("AV1 sequence header uvlc value is too long"));
+        }
+    }
+    let suffix = if leading_zeros == 0 {
+        0
+    } else {
+        let suffix = reader.read_bits::<u64>(leading_zeros as usize);
+        if reader.has_overrun() {
+            return Err(MediaCodecError::corrupted("AV1 sequence header timing info is truncated"));
+        }
+        suffix
+    };
+    Ok(((1u64 << leading_zeros) - 1) + suffix)
+}
+
+/// Splits an OBU byte stream (the `configOBUs` field of an `av1C` record or one temporal unit) into
+/// `(obu_type, obu_payload)` pairs. Supports the `obu_extension_flag` byte and both sized and unsized OBUs.
+fn av1_obus(data: &[u8]) -> Result<Vec<(u8, &[u8])>> {
+    let mut obus = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < data.len() {
+        let header = data[cursor];
+        if header & 0x80 != 0 {
+            return Err(MediaCodecError::corrupted("AV1 OBU has the forbidden bit set"));
+        }
+        let obu_type = (header >> 3) & 0x0F;
+        let extension_flag = header & 0x04 != 0;
+        let has_size_field = header & 0x02 != 0;
+        cursor += 1;
+        if extension_flag {
+            if cursor >= data.len() {
+                return Err(MediaCodecError::corrupted("AV1 OBU extension header is truncated"));
+            }
+            cursor += 1;
+        }
+        if has_size_field {
+            let Some((size, consumed)) = av1_read_leb128(&data[cursor..]) else {
+                return Err(MediaCodecError::corrupted(
+                    "AV1 OBU size field is truncated or longer than 8 bytes",
+                ));
+            };
+            cursor += consumed;
+            let size = usize::try_from(size)
+                .map_err(|_| MediaCodecError::corrupted("AV1 OBU size does not fit in memory"))?;
+            let end = cursor
+                .checked_add(size)
+                .filter(|&end| end <= data.len())
+                .ok_or_else(|| MediaCodecError::corrupted("AV1 OBU payload is truncated"))?;
+            obus.push((obu_type, &data[cursor..end]));
+            cursor = end;
+        } else {
+            // An unsized OBU runs to the end of the buffer (allowed for the last OBU of a temporal unit).
+            obus.push((obu_type, &data[cursor..]));
+            cursor = data.len();
+        }
+    }
+    Ok(obus)
+}
+
+/// Parses an AV1 Sequence Header OBU payload (the bytes after the OBU header and size field) up to
+/// `max_frame_height_minus_1` and returns the sequence's coded dimensions. Only the fields up to the dimensions
+/// are read; timing/decoder-model and operating-point information are skipped structurally. Truncated or
+/// overlong headers return `Corrupted`.
+pub fn parse_av1_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader> {
+    let mut reader = BitReader::new(payload);
+    let profile = reader.read_bits::<u8>(3);
+    let still_picture = reader.read_bit();
+    let reduced_still_picture_header = reader.read_bit();
+    if reduced_still_picture_header {
+        reader.skip_bits(5); // seq_level_idx[0]
+    } else {
+        let timing_info_present_flag = reader.read_bit();
+        let mut decoder_model_info_present_flag = false;
+        let mut buffer_delay_length_minus_1 = 0usize;
+        if timing_info_present_flag {
+            reader.skip_bits(32); // num_units_in_display_tick
+            reader.skip_bits(32); // time_scale
+            if reader.read_bit() {
+                av1_read_uvlc(&mut reader)?; // num_ticks_per_picture_minus_1
+            }
+            decoder_model_info_present_flag = reader.read_bit();
+            if decoder_model_info_present_flag {
+                buffer_delay_length_minus_1 = usize::from(reader.read_bits::<u8>(5));
+                reader.skip_bits(32); // num_units_in_decoding_tick
+                reader.skip_bits(5); // buffer_removal_time_length_minus_1
+                reader.skip_bits(5); // frame_presentation_time_length_minus_1
+            }
+        }
+        let initial_display_delay_present_flag = reader.read_bit();
+        let operating_points_cnt_minus_1 = reader.read_bits::<u8>(5);
+        for _ in 0..=operating_points_cnt_minus_1 {
+            reader.skip_bits(12); // operating_point_idc[i]
+            let seq_level_idx = reader.read_bits::<u8>(5);
+            if seq_level_idx > 7 {
+                reader.skip_bits(1); // seq_tier[i]
+            }
+            if decoder_model_info_present_flag && reader.read_bit() {
+                // operating_parameters_info(i)
+                reader.skip_bits(buffer_delay_length_minus_1 + 1); // decoder_buffer_delay
+                reader.skip_bits(buffer_delay_length_minus_1 + 1); // encoder_buffer_delay
+                reader.skip_bits(1); // low_delay_mode_flag
+            }
+            if initial_display_delay_present_flag && reader.read_bit() {
+                reader.skip_bits(4); // initial_display_delay_minus_1[i]
+            }
+        }
+    }
+    let frame_width_bits_minus_1 = usize::from(reader.read_bits::<u8>(4));
+    let frame_height_bits_minus_1 = usize::from(reader.read_bits::<u8>(4));
+    let max_frame_width_minus_1 = reader.read_bits::<u32>(frame_width_bits_minus_1 + 1);
+    let max_frame_height_minus_1 = reader.read_bits::<u32>(frame_height_bits_minus_1 + 1);
+    if reader.has_overrun() {
+        return Err(MediaCodecError::corrupted("AV1 sequence header is truncated"));
+    }
+    Ok(Av1SequenceHeader {
+        profile,
+        still_picture,
+        reduced_still_picture_header,
+        width: max_frame_width_minus_1
+            .checked_add(1)
+            .ok_or_else(|| MediaCodecError::corrupted("AV1 sequence header width overflows"))?,
+        height: max_frame_height_minus_1
+            .checked_add(1)
+            .ok_or_else(|| MediaCodecError::corrupted("AV1 sequence header height overflows"))?,
+    })
+}
+
+/// Walks an OBU sequence (`av1C` `configOBUs` or a temporal unit / first frame) and returns the first
+/// Sequence Header OBU's dimensions. Returns `Ok(None)` when the data contains no sequence header; malformed OBU
+/// framing or a truncated sequence header returns `Corrupted`.
+pub fn av1_sequence_header_from_obus(data: &[u8]) -> Result<Option<Av1SequenceHeader>> {
+    for (obu_type, payload) in av1_obus(data)? {
+        if obu_type == AV1_OBU_SEQUENCE_HEADER {
+            return parse_av1_sequence_header(payload).map(Some);
+        }
+    }
+    Ok(None)
+}
+
 /// Parses the `av1C` box (AV1CodecConfigurationRecord, ISO-BMFF) the way Android's MediaCodec accepts it as
-/// `csd-0`. Only the fixed header and the optional `configOBUs` are read; width/height are intentionally absent
-/// (the decoder learns them from the first frame, like VP9). The CSD bytes are the whole box.
+/// `csd-0`. The record is a 4-byte fixed header followed by an optional `initial_presentation_delay` byte and,
+/// for version 1, `configOBUs` that run verbatim to the end of the record — there is **no** length prefix in
+/// front of `configOBUs` (ISO/IEC 14496-15 `AV1CodecConfigurationRecord`). The CSD bytes are the whole record.
 pub fn parse_av1_codec_configuration(data: &[u8]) -> Result<Av1CodecConfiguration> {
     if data.len() < 4 {
         return Err(MediaCodecError::corrupted("AV1 codec configuration is truncated"));
@@ -2164,34 +2361,10 @@ pub fn parse_av1_codec_configuration(data: &[u8]) -> Result<Av1CodecConfiguratio
     } else {
         None
     };
-    let config_obus = if version == 1 {
-        if cursor >= data.len() {
-            Vec::new()
-        } else {
-            let mut length = 0u64;
-            let mut leb_bytes = 0usize;
-            while cursor + leb_bytes < data.len() {
-                let byte = data[cursor + leb_bytes];
-                leb_bytes += 1;
-                length |= ((byte & 0x7F) as u64) << (7 * (leb_bytes - 1));
-                if byte & 0x80 == 0 {
-                    break;
-                }
-                if leb_bytes >= 8 {
-                    return Err(MediaCodecError::corrupted("AV1 codec configuration leb128 is too long"));
-                }
-            }
-            if leb_bytes == 0 || cursor + leb_bytes > data.len() {
-                return Err(MediaCodecError::corrupted("AV1 codec configuration leb128 length is truncated"));
-            }
-            let start = cursor + leb_bytes;
-            let end = start + usize::try_from(length).unwrap_or(usize::MAX);
-            if end > data.len() {
-                return Err(MediaCodecError::corrupted("AV1 codec configuration OBUs are truncated"));
-            }
-            let _ = cursor;
-            data[start..end].to_vec()
-        }
+    // configOBUs is the rest of the AV1CodecConfigurationRecord verbatim: a sequence of OBU bytes with no outer
+    // length field. (It is not a length-prefixed blob; the first OBU header byte is already part of configOBUs.)
+    let config_obus = if version == 1 && cursor < data.len() {
+        data[cursor..].to_vec()
     } else {
         Vec::new()
     };
@@ -2209,14 +2382,24 @@ pub fn parse_av1_codec_configuration(data: &[u8]) -> Result<Av1CodecConfiguratio
     })
 }
 
-/// Builds an AV1 `VideoConfig` from an `av1C` box: width/height are unknown until the first frame (the decoder
-/// learns them from `output format changed`), so `coded_size`/`display_size` are 0x0 and the caller must resize
-/// after the first decoded frame. The CSD is the av1C bytes as `csd-0`; configOBUs (version==1) are `csd-1`.
+/// Builds an AV1 `VideoConfig` from an `av1C` box. The CSD is the av1C record bytes as `csd-0`; `configOBUs`
+/// (version 1, everything after the fixed/delay header) are `csd-1` verbatim.
+///
+/// `coded_size`/`display_size` are taken from a Sequence Header OBU inside `configOBUs` when one is present (the
+/// usual libaom/FFmpeg MP4 layout; the M8 sample's `av1C` carries an 11-byte sequence header and yields 320x240).
+/// If `configOBUs` has no sequence header they stay 0x0: the codec cannot be configured from this record alone, so
+/// call [`VideoConfig::with_dimensions`] with the track/container size (or extract it from the first temporal
+/// unit with [`av1_sequence_header_from_obus`]) before handing it to the decoder. `VideoDecoder::new` refuses an
+/// AV1 config that still has 0x0 dimensions; use `VideoDecoder::new_with_dimensions` for that case.
 pub fn av1_configuration_from_codec_configuration(data: &[u8]) -> Result<VideoConfig> {
     let av1c = parse_av1_codec_configuration(data)?;
     if av1c.bit_depth != 8 {
         return Err(MediaCodecError::not_implemented("tenlux-mediacodec supports only 8-bit AV1"));
     }
+    let size = match av1_sequence_header_from_obus(&av1c.config_obus)? {
+        Some(header) => Size::new(header.width, header.height),
+        None => Size::new(0, 0),
+    };
     let mut csd = vec![data.to_vec()];
     if !av1c.config_obus.is_empty() {
         csd.push(av1c.config_obus);
@@ -2224,8 +2407,8 @@ pub fn av1_configuration_from_codec_configuration(data: &[u8]) -> Result<VideoCo
     Ok(VideoConfig {
         codec: VideoCodec::Av1,
         mime: MIME_AV1,
-        coded_size: Size::new(0, 0),
-        display_size: Size::new(0, 0),
+        coded_size: size,
+        display_size: size,
         csd,
         nal_unit_length_size: 0,
         reorder_frames: 0,
@@ -2439,6 +2622,15 @@ mod tests {
         0x81, 0x1f, 0x00, 0x00,
     ];
 
+    // The av1C from the M8 device-test Moto stream (FFmpeg libaom, 320x240): 4-byte header + a 13-byte sequence of
+    // OBUs. configOBUs is NOT length-prefixed: the first byte 0x0a is the OBU header of a Sequence Header OBU
+    // (type 1, has_size_field), 0x0b is its size (11), and the following 11 bytes are the sequence header payload.
+    #[rustfmt::skip]
+    const AV1C_REAL_320X240: [u8; 17] = [
+        0x81, 0x00, 0x0c, 0x00,
+        0x0a, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x3c, 0xff, 0xbc, 0xda, 0xf9, 0x00, 0x40,
+    ];
+
     #[test]
     fn av1c_parses_marker_profile_level_tier_bit_depth() {
         let parsed = parse_av1_codec_configuration(&AV1C_8BIT_420_PROFILE0_LEVEL31).expect("av1C 8-bit");
@@ -2449,33 +2641,181 @@ mod tests {
         assert!(!parsed.monochrome);
         assert!(!parsed.chroma_subsampling_x);
         assert!(!parsed.chroma_subsampling_y);
+        assert!(parsed.config_obus.is_empty());
     }
 
     #[test]
     fn av1c_rejects_truncated_and_unmarked_and_version2() {
-        assert!(parse_av1_codec_configuration(&[0x01, 0x1f]).is_err());
-        assert!(parse_av1_codec_configuration(&[0x00, 0x1f, 0x80, 0x00]).is_err());
-        assert!(parse_av1_codec_configuration(&[0x82, 0x1f, 0x80, 0x00]).is_err());
+        // Shorter than the 4-byte fixed header.
+        for prefix in [&[][..], &[0x81][..], &[0x81, 0x1f][..], &[0x81, 0x1f, 0x00][..]] {
+            let error = parse_av1_codec_configuration(prefix).unwrap_err();
+            assert_eq!(error.category(), ErrorCategory::Corrupted, "{prefix:02x?}");
+        }
+        // Marker bit missing.
+        let error = parse_av1_codec_configuration(&[0x00, 0x1f, 0x80, 0x00]).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::Corrupted);
+        // Version 2 is not understood.
+        let error = parse_av1_codec_configuration(&[0x82, 0x1f, 0x80, 0x00]).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+        // initial_presentation_delay_present = 1 but the delay byte is missing (byte3 bit 5).
+        let error = parse_av1_codec_configuration(&[0x81, 0x1f, 0x00, 0x20]).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::Corrupted);
+        // With the delay byte present the record parses; configOBUs start after it.
+        let with_delay = [0x81, 0x1f, 0x00, 0x20, 0x05, 0x0a, 0x01, 0xAA];
+        let parsed = parse_av1_codec_configuration(&with_delay).expect("delay byte");
+        assert_eq!(parsed.initial_presentation_delay_minus_one, Some(5));
+        assert_eq!(parsed.config_obus, vec![0x0a, 0x01, 0xAA]);
     }
 
     #[test]
-    fn av1c_config_obus_version1_leb128_roundtrip() {
-        let av1c = [0x81u8, 0x1f, 0x00, 0x00, 0x03, 0x01, 0x02, 0x03];
-        let parsed = parse_av1_codec_configuration(&av1c).expect("v1 leb128");
-        assert_eq!(parsed.config_obus, vec![0x01, 0x02, 0x03]);
-        let config = av1_configuration_from_codec_configuration(&av1c).expect("8-bit av1C -> VideoConfig");
+    fn av1c_config_obus_are_the_remaining_record_bytes_without_a_length_prefix() {
+        let parsed = parse_av1_codec_configuration(&AV1C_REAL_320X240).expect("real av1C");
+        assert_eq!(parsed.profile, 0);
+        assert_eq!(parsed.level, 0);
+        assert_eq!(parsed.bit_depth, 8);
+        assert!(parsed.chroma_subsampling_x);
+        assert!(parsed.chroma_subsampling_y);
+        // Exactly the 13 bytes from the M8 report, starting with the OBU header 0x0a — not the 10-byte garbage
+        // `0b 00 00 00 04 3c ff bc da f9` that the old leb128-prefix parser produced.
+        assert_eq!(
+            parsed.config_obus,
+            vec![0x0a, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x3c, 0xff, 0xbc, 0xda, 0xf9, 0x00, 0x40]
+        );
+        assert_eq!(parsed.config_obus.len(), 13);
+
+        let config = av1_configuration_from_codec_configuration(&AV1C_REAL_320X240).expect("real av1C -> config");
         assert_eq!(config.codec, VideoCodec::Av1);
         assert_eq!(config.mime, MIME_AV1);
         assert_eq!(config.csd.len(), 2);
-        assert_eq!(config.csd[0], av1c.to_vec());
-        assert_eq!(config.csd[1], vec![0x01, 0x02, 0x03]);
+        assert_eq!(config.csd[0], AV1C_REAL_320X240.to_vec());
+        assert_eq!(config.csd[1], parsed.config_obus);
+        // Dimensions come from the Sequence Header OBU in configOBUs.
+        assert_eq!(config.coded_size, Size::new(320, 240));
+        assert_eq!(config.display_size, Size::new(320, 240));
+    }
+
+    #[test]
+    fn av1c_empty_or_non_sequence_config_obus_leave_dimensions_unknown() {
+        // No configOBUs at all: csd-1 is absent and the size stays 0x0 (the decoder must then get explicit dims).
+        let config = av1_configuration_from_codec_configuration(&AV1C_8BIT_420_PROFILE0_LEVEL31).expect("4-byte av1C");
+        assert_eq!(config.csd.len(), 1);
+        assert_eq!(config.csd[0], AV1C_8BIT_420_PROFILE0_LEVEL31.to_vec());
         assert_eq!(config.coded_size, Size::new(0, 0));
+        assert_eq!(config.display_size, Size::new(0, 0));
+
+        // configOBUs present but only a Metadata OBU (type 5, header 0x2a, size 2): kept in csd-1 verbatim, no
+        // sequence header, so still unknown size.
+        let metadata_only = [0x81u8, 0x00, 0x0c, 0x00, 0x2a, 0x02, 0xAA, 0xBB];
+        let parsed = parse_av1_codec_configuration(&metadata_only).expect("metadata only");
+        assert_eq!(parsed.config_obus, vec![0x2a, 0x02, 0xAA, 0xBB]);
+        let config = av1_configuration_from_codec_configuration(&metadata_only).expect("metadata config");
+        assert_eq!(config.csd.len(), 2);
+        assert_eq!(config.csd[1], vec![0x2a, 0x02, 0xAA, 0xBB]);
+        assert_eq!(config.coded_size, Size::new(0, 0));
+
+        // An explicit size resolves the unknown size.
+        let sized = config.clone().with_dimensions(320, 240).expect("explicit dimensions");
+        assert_eq!(sized.coded_size, Size::new(320, 240));
+        assert_eq!(sized.display_size, Size::new(320, 240));
+        assert_eq!(
+            config.clone().with_dimensions(0, 240).unwrap_err().category(),
+            ErrorCategory::Invalid
+        );
+        assert_eq!(
+            config.clone().with_dimensions(320, 0).unwrap_err().category(),
+            ErrorCategory::Invalid
+        );
+        assert_eq!(
+            config.clone().with_dimensions(u32::MAX, 240).unwrap_err().category(),
+            ErrorCategory::Invalid
+        );
+    }
+
+    #[test]
+    fn av1c_truncated_obus_in_config_obus_are_corrupted() {
+        let with_obus = |obus: &[u8]| {
+            let mut record = AV1C_8BIT_420_PROFILE0_LEVEL31.to_vec();
+            record.extend_from_slice(obus);
+            record
+        };
+        // OBU header without its size field.
+        for obus in [
+            &[0x0a][..],
+            &[0x0a, 0x0b, 0x00, 0x01][..],         // size says 11 bytes, only 2 follow
+            &[0x0a, 0x0b, 0x00, 0x00, 0x00, 0x04][..], // sequence header payload cut short
+            &[0x8a, 0x00][..],                     // forbidden bit set
+            &[0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00][..], // leb128 > 8 bytes
+        ] {
+            let record = with_obus(obus);
+            // The record parser itself only slices bytes; the sequence-header walk is what rejects malformed OBUs.
+            assert!(parse_av1_codec_configuration(&record).is_ok(), "{obus:02x?}");
+            let error = av1_configuration_from_codec_configuration(&record).unwrap_err();
+            assert_eq!(error.category(), ErrorCategory::Corrupted, "{obus:02x?}");
+        }
+    }
+
+    #[test]
+    fn av1_sequence_header_obus_yield_dimensions() {
+        // The real OBU from the M8 av1C: 0x0a header (sequence header, sized), 0x0b size = 11.
+        let real_obus = &AV1C_REAL_320X240[4..];
+        let header = av1_sequence_header_from_obus(real_obus).expect("sequence header").expect("present");
+        assert_eq!(header.profile, 0);
+        assert!(!header.still_picture);
+        assert!(!header.reduced_still_picture_header);
+        assert_eq!(header.width, 320);
+        assert_eq!(header.height, 240);
+        assert_eq!(parse_av1_sequence_header(&real_obus[2..]).unwrap(), header);
+
+        // A temporal delimiter OBU (type 2, header 0x12, size 0) before the sequence header is skipped.
+        let mut temporal_unit = vec![0x12, 0x00];
+        temporal_unit.extend_from_slice(real_obus);
+        assert_eq!(av1_sequence_header_from_obus(&temporal_unit).unwrap(), Some(header.clone()));
+        // A temporal unit with no sequence header (e.g. a later inter frame) reports None.
+        assert_eq!(av1_sequence_header_from_obus(&[0x12, 0x00, 0x32, 0x01, 0xAA]).unwrap(), None);
+        assert_eq!(av1_sequence_header_from_obus(&[]).unwrap(), None);
+
+        // reduced_still_picture_header = 1 branch: profile 0, still picture, level index 4, 8-bit width/height
+        // fields, width_minus_1 = 127 (128) and height_minus_1 = 95 (96).
+        let mut writer = TestBitWriter::new();
+        writer.write_bits(0, 3); // seq_profile
+        writer.write_bits(1, 1); // still_picture
+        writer.write_bits(1, 1); // reduced_still_picture_header
+        writer.write_bits(4, 5); // seq_level_idx[0]
+        writer.write_bits(7, 4); // frame_width_bits_minus_1
+        writer.write_bits(7, 4); // frame_height_bits_minus_1
+        writer.write_bits(127, 8); // max_frame_width_minus_1
+        writer.write_bits(95, 8); // max_frame_height_minus_1
+        writer.write_bits(0, 6); // trailing bits pad the 34-bit header to whole bytes
+        let reduced = parse_av1_sequence_header(&writer.bytes).expect("reduced still picture header");
+        assert_eq!(reduced.profile, 0);
+        assert!(reduced.still_picture);
+        assert!(reduced.reduced_still_picture_header);
+        assert_eq!(reduced.width, 128);
+        assert_eq!(reduced.height, 96);
+
+        // Every prefix of the real payload is handled without panicking. Prefixes shorter than the 54 bits up to
+        // and including max_frame_height_minus_1 (7 bytes) are Corrupted; longer prefixes already carry both sizes.
+        let real_payload = &real_obus[2..];
+        for end in 0..real_payload.len() {
+            let parsed = std::panic::catch_unwind(|| parse_av1_sequence_header(&real_payload[..end]));
+            assert!(parsed.is_ok(), "sequence header parser panicked at prefix length {end}");
+        }
+        for end in 0..7 {
+            assert_eq!(
+                parse_av1_sequence_header(&real_payload[..end]).unwrap_err().category(),
+                ErrorCategory::Corrupted,
+                "prefix length {end}"
+            );
+        }
     }
 
     #[test]
     fn av1c_10bit_is_not_implemented_yet() {
         let av1c = [0x81u8, 0x1f, 0x40, 0x00];
-        assert!(av1_configuration_from_codec_configuration(&av1c).is_err());
+        assert_eq!(
+            av1_configuration_from_codec_configuration(&av1c).unwrap_err().category(),
+            ErrorCategory::NotImplemented
+        );
     }
 
     #[test]

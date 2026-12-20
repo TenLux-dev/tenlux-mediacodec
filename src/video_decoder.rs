@@ -17,7 +17,7 @@ use crate::error::{ErrorCategory, MediaCodecError, Result};
 use crate::ffi::{
     BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, BUFFER_FLAG_KEY_FRAME, Codec, Format, OutputEvent,
 };
-use crate::format_spec::{BufferSuffix, FrameTransform};
+use crate::format_spec::{BufferSuffix, FormatPlan, FrameTransform, VideoFormatSpec};
 use crate::video_config::{
     Size, VideoCodec, VideoConfig, frame_nal_units, h263_configuration_from_picture_header,
     nal_unit_is_parameter_set, parse_h264_configuration, parse_h265_configuration, parse_video_configuration,
@@ -104,10 +104,16 @@ pub struct VideoDecoder {
 
 impl VideoDecoder {
     /// Creates, configures and starts the codec. H.264 and H.265 require their configuration record (or Annex-B
-    /// parameter sets); AV1 requires an `av1C` box; MPEG-4 Part 2 requires the `DecoderSpecificInfo` bytes from the
-    /// ESDS (VOS/VOL start codes, see [`crate::video_config::mpeg4_configuration_from_codec_private`]); VP8, VP9 and
-    /// H.263 are configured lazily from the first keyframe/intra picture passed to [`Self::queue_frame`]. H.263 has
-    /// no codec-specific data, so `initialization_data` is ignored for it.
+    /// parameter sets); MPEG-4 Part 2 requires the `DecoderSpecificInfo` bytes from the ESDS (VOS/VOL start codes,
+    /// see [`crate::video_config::mpeg4_configuration_from_codec_private`]); VP8, VP9 and H.263 are configured
+    /// lazily from the first keyframe/intra picture passed to [`Self::queue_frame`]. H.263 has no codec-specific
+    /// data, so `initialization_data` is ignored for it.
+    ///
+    /// AV1 takes an `av1C` record. Its `configOBUs` are sent as `csd-1` and, when they contain a Sequence Header
+    /// OBU, supply the coded width/height used for `MediaFormat` (`width`/`height`). An `av1C` without a sequence
+    /// header has unknown dimensions: [`Self::new`] then returns `Invalid` with a hint instead of sending
+    /// `width=0, height=0` to MediaCodec; use [`Self::new_with_dimensions`] with the track/container size (or an
+    /// `av1C` that carries the sequence header) in that case.
     pub fn new(codec: VideoCodec, initialization_data: &[u8]) -> Result<Self> {
         if matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::H263) {
             return Ok(Self {
@@ -125,10 +131,36 @@ impl VideoDecoder {
             });
         }
         let config = parse_video_configuration(codec, initialization_data)?;
+        Self::from_config(config)
+    }
+
+    /// Like [`Self::new`], but with explicit `width`/`height` that override the parsed coded/display size. This
+    /// is the path for AV1 streams whose `av1C` `configOBUs` carry no Sequence Header OBU (the caller passes the
+    /// `video/av01` track size from the container), and it also lets a container override H.264/H.265/MPEG-4
+    /// dimensions. Both dimensions must be positive and fit `MediaFormat`; otherwise this returns `Invalid`.
+    /// VP8, VP9 and H.263 take their size from the bitstream and return `Invalid` here (use [`Self::new`]).
+    pub fn new_with_dimensions(
+        codec: VideoCodec,
+        initialization_data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        if matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::H263) {
+            return Err(MediaCodecError::invalid(
+                "VP8, VP9 and H.263 are configured lazily from their first keyframe/intra picture; their size cannot \
+                 be overridden with new_with_dimensions",
+            ));
+        }
+        let config = parse_video_configuration(codec, initialization_data)?.with_dimensions(width, height)?;
+        Self::from_config(config)
+    }
+
+    fn from_config(config: VideoConfig) -> Result<Self> {
+        let codec_kind = config.codec;
         let codec_handle = Self::create_codec(&config)?;
         Ok(Self {
             codec: Some(codec_handle),
-            codec_kind: codec,
+            codec_kind,
             config: Some(config),
             output_layout: None,
             frame_transform: FrameTransform::none(),
@@ -142,21 +174,12 @@ impl VideoDecoder {
     }
 
     fn create_codec(config: &VideoConfig) -> Result<Codec> {
-        let mut codec = Codec::create_decoder(config.mime)?;
+        // Build the exact configure plan first (pure; rejects unknown 0x0 AV1 dimensions before any NDK call), then
+        // write that same plan into the NDK MediaFormat and configure the codec with it.
+        let plan = video_configure_plan(config)?;
+        let mut codec = Codec::create_decoder(&plan.mime)?;
         let mut format = Format::new()?;
-        format.set_mime(config.mime)?;
-        let width = i32::try_from(config.coded_size.width())
-            .map_err(|_| MediaCodecError::invalid("Video width does not fit MediaFormat"))?;
-        let height = i32::try_from(config.coded_size.height())
-            .map_err(|_| MediaCodecError::invalid("Video height does not fit MediaFormat"))?;
-        format.set_i32("width", width);
-        format.set_i32("height", height);
-        for (index, csd) in config.csd.iter().enumerate() {
-            if csd.len() > i32::MAX as usize {
-                return Err(MediaCodecError::invalid("CSD buffer is too large for MediaFormat"));
-            }
-            format.set_csd(index, csd)?;
-        }
+        plan.write_to(&mut format)?;
         codec.configure(&format)?;
         codec.start()?;
         Ok(codec)
@@ -225,6 +248,27 @@ impl VideoDecoder {
             ));
         }
         let config = parse_video_configuration(self.codec_kind, initialization_data)?;
+        self.install_config(config)?;
+        Ok(true)
+    }
+
+    /// Like [`Self::reconfigure`], but with explicit coded/display dimensions. For AV1 this is the way to rebuild
+    /// from a new `av1C` that has no Sequence Header OBU in `configOBUs` (pass the track size) or when the
+    /// resolution changed; plain [`Self::reconfigure`] returns `Invalid` for that case instead of sending 0x0.
+    /// Returns `Invalid` for lazily configured VP8/VP9/H.263.
+    pub fn reconfigure_with_dimensions(
+        &mut self,
+        initialization_data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<bool> {
+        if matches!(self.codec_kind, VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::H263) {
+            return Err(MediaCodecError::invalid(
+                "VP8, VP9 and H.263 are configured lazily and have no explicit configuration record to reconfigure \
+                 from",
+            ));
+        }
+        let config = parse_video_configuration(self.codec_kind, initialization_data)?.with_dimensions(width, height)?;
         self.install_config(config)?;
         Ok(true)
     }
@@ -553,6 +597,32 @@ impl VideoDecoder {
     }
 }
 
+/// Pure `MediaFormat` plan the decoder writes when configuring `config`: `mime`, `width`, `height`, every `csd-N`
+/// in order. This is exactly what [`VideoDecoder::create_codec`] applies on Android through the same
+/// [`VideoFormatSpec`] path, so host tests can assert the configure plan without NDK.
+///
+/// Returns `Invalid` when an AV1 configuration still has unknown 0x0 dimensions: `c2.android.av1-dav1d.decoder`
+/// on Moto rejects `width=0, height=0` with `configure: err(-22)` (EINVAL, M8). Give the dimensions explicitly via
+/// [`VideoDecoder::new_with_dimensions`] / [`VideoConfig::with_dimensions`], or use an `av1C` whose `configOBUs`
+/// contain a Sequence Header OBU ([`crate::video_config::av1_sequence_header_from_obus`] extracts it from either
+/// `configOBUs` or the first temporal unit).
+pub fn video_configure_plan(config: &VideoConfig) -> Result<FormatPlan> {
+    if config.csd.iter().any(|csd| csd.len() > i32::MAX as usize) {
+        return Err(MediaCodecError::invalid("CSD buffer is too large for MediaFormat"));
+    }
+    if config.codec == VideoCodec::Av1 && (config.coded_size.width() == 0 || config.coded_size.height() == 0) {
+        return Err(MediaCodecError::invalid(format!(
+            "AV1 coded size is unknown ({}x{}): MediaCodec rejects a 0x0 AV1 MediaFormat with EINVAL; pass the \
+             track width/height to VideoDecoder::new_with_dimensions (or VideoConfig::with_dimensions), or provide \
+             an av1C whose configOBUs contain a Sequence Header OBU",
+            config.coded_size.width(),
+            config.coded_size.height()
+        )));
+    }
+    let spec = VideoFormatSpec::try_from(config)?;
+    spec.plan()
+}
+
 fn same_decoding_config(old: &VideoConfig, new: &VideoConfig) -> bool {
     old.codec == new.codec
         && old.csd == new.csd
@@ -855,5 +925,162 @@ mod tests {
         assert!(in_band_configuration(VideoCodec::Mpeg4, &[&vol, &vop]).is_none());
         assert!(!nal_unit_is_parameter_set(VideoCodec::H263, &h263_intra));
         assert!(!nal_unit_is_parameter_set(VideoCodec::Mpeg4, &vol));
+    }
+
+    // M8 Moto stream av1C (FFmpeg libaom, 320x240): 4-byte header + 13-byte configOBUs holding a Sequence Header OBU.
+    #[rustfmt::skip]
+    const AV1C_WITH_SEQUENCE_HEADER: [u8; 17] = [
+        0x81, 0x00, 0x0c, 0x00,
+        0x0a, 0x0b, 0x00, 0x00, 0x00, 0x04, 0x3c, 0xff, 0xbc, 0xda, 0xf9, 0x00, 0x40,
+    ];
+    // 8-bit 4:2:0 profile 0 av1C with no configOBUs (the caller must supply the track size).
+    const AV1C_WITHOUT_CONFIG_OBUS: [u8; 4] = [0x81, 0x00, 0x0c, 0x00];
+
+    #[test]
+    fn av1_configure_plan_carries_parsed_dimensions_and_config_obus_as_csd() {
+        let config =
+            crate::video_config::av1_configuration_from_codec_configuration(&AV1C_WITH_SEQUENCE_HEADER).expect("av1C");
+        assert_eq!(config.coded_size, Size::new(320, 240));
+        let plan = video_configure_plan(&config).expect("configure plan for parsed 320x240 AV1");
+        // The plan is exactly what create_codec writes: mime + width, height, csd-0, csd-1 in that order.
+        assert_eq!(plan.mime, "video/av01");
+        assert_eq!(plan.fields.len(), 4);
+        assert_eq!(
+            plan.get("width"),
+            Some(&crate::format_spec::FormatValue::Int32(320))
+        );
+        assert_eq!(
+            plan.get("height"),
+            Some(&crate::format_spec::FormatValue::Int32(240))
+        );
+        assert_eq!(plan.csd(0), Some(&AV1C_WITH_SEQUENCE_HEADER[..]));
+        // csd-1 is the exact 13 configOBU bytes (OBU header 0x0a first), not the old length-prefixed garbage.
+        assert_eq!(plan.csd(1), Some(&AV1C_WITH_SEQUENCE_HEADER[4..]));
+        assert_eq!(plan.csd(1).map(<[u8]>::len), Some(13));
+        assert_eq!(plan.csd(2), None);
+
+        // The plan goes through the same FormatSink path create_codec uses; a recorder shows the NDK-form fields.
+        let mut recorder = crate::format_spec::FormatRecorder::new();
+        plan.write_to(&mut recorder).expect("recorder accepts the plan");
+        assert_eq!(recorder.mime(), Some("video/av01"));
+        assert_eq!(recorder.int32("width"), Some(320));
+        assert_eq!(recorder.int32("height"), Some(240));
+        assert_eq!(recorder.csd(0), Some(&AV1C_WITH_SEQUENCE_HEADER[..]));
+        assert_eq!(recorder.csd(1), Some(&AV1C_WITH_SEQUENCE_HEADER[4..]));
+    }
+
+    #[test]
+    fn av1_unknown_size_is_rejected_before_ndk_and_explicit_dimensions_fill_the_plan() {
+        let config = crate::video_config::av1_configuration_from_codec_configuration(&AV1C_WITHOUT_CONFIG_OBUS)
+            .expect("av1C without configOBUs");
+        assert_eq!(config.coded_size, Size::new(0, 0));
+        assert_eq!(config.csd.len(), 1);
+
+        // The pure plan rejects 0x0 with an actionable hint (the old code would have sent width=0/height=0 to
+        // MediaCodec, which dav1d answers with EINVAL).
+        let error = video_configure_plan(&config).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::Invalid);
+        let text = error.to_string();
+        assert!(text.contains("0x0"), "{text}");
+        assert!(text.contains("new_with_dimensions"), "{text}");
+        assert!(text.contains("Sequence Header"), "{text}");
+
+        // High-level construction with an unknown-size av1C fails in the same place, before any NDK call, and on a
+        // host reports Invalid rather than the generic NotImplemented of a valid configuration.
+        let error = match VideoDecoder::new(VideoCodec::Av1, &AV1C_WITHOUT_CONFIG_OBUS) {
+            Ok(_) => panic!("AV1 without dimensions must not construct a decoder"),
+            Err(error) => error,
+        };
+        assert_eq!(error.category(), ErrorCategory::Invalid);
+        assert!(error.to_string().contains("new_with_dimensions"), "{error}");
+
+        // Explicit dimensions produce a complete 320x240 plan with only csd-0 (no configOBUs -> no csd-1).
+        let sized = config.with_dimensions(320, 240).expect("explicit dimensions");
+        let plan = video_configure_plan(&sized).expect("explicit-dimension AV1 plan");
+        assert_eq!(
+            plan.get("width"),
+            Some(&crate::format_spec::FormatValue::Int32(320))
+        );
+        assert_eq!(
+            plan.get("height"),
+            Some(&crate::format_spec::FormatValue::Int32(240))
+        );
+        assert_eq!(plan.csd(0), Some(&AV1C_WITHOUT_CONFIG_OBUS[..]));
+        assert_eq!(plan.csd(1), None);
+
+        // With explicit dimensions the config passes validation and reaches only the host NDK boundary.
+        let error = match VideoDecoder::new_with_dimensions(VideoCodec::Av1, &AV1C_WITHOUT_CONFIG_OBUS, 320, 240) {
+            Ok(_) => panic!("host must not create an Android codec"),
+            Err(error) => error,
+        };
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+        // An av1C whose configOBUs carry the sequence header needs no extra dimensions: VideoDecoder::new derives
+        // 320x240 itself and also reaches only the NDK boundary on this host.
+        let error = match VideoDecoder::new(VideoCodec::Av1, &AV1C_WITH_SEQUENCE_HEADER) {
+            Ok(_) => panic!("host must not create an Android codec"),
+            Err(error) => error,
+        };
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+
+        // Invalid explicit dimensions are rejected before any NDK call.
+        for (width, height) in [(0, 240), (320, 0), (0, 0), (u32::MAX, 240), (320, u32::MAX)] {
+            let error = match VideoDecoder::new_with_dimensions(
+                VideoCodec::Av1,
+                &AV1C_WITHOUT_CONFIG_OBUS,
+                width,
+                height,
+            ) {
+                Ok(_) => panic!("invalid dimensions must not construct a decoder"),
+                Err(error) => error,
+            };
+            assert_eq!(error.category(), ErrorCategory::Invalid, "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn new_with_dimensions_overrides_parsed_size_and_rejects_lazy_codecs() {
+        const H264_BASELINE_AVCC: [u8; 42] = [
+            0x01, 0x42, 0xc0, 0x28, 0xff, 0xe1, 0x00, 0x1a, 0x67, 0x42, 0xc0, 0x28, 0xd9, 0x00, 0x78, 0x02, 0x27, 0xe5,
+            0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x3c, 0x60, 0xc9, 0x20, 0x01, 0x00,
+            0x05, 0x68, 0xcb, 0x83, 0xcb, 0x20,
+        ];
+        let parsed = crate::video_config::parse_h264_configuration(&H264_BASELINE_AVCC).expect("avcC");
+        let plan = video_configure_plan(&parsed).expect("H.264 plan");
+        assert_eq!(
+            plan.get("width"),
+            Some(&crate::format_spec::FormatValue::Int32(1920))
+        );
+        assert_eq!(
+            plan.get("height"),
+            Some(&crate::format_spec::FormatValue::Int32(1088))
+        );
+        // An explicit container size overrides both coded and display dimensions in the plan.
+        let overridden = parsed.with_dimensions(1280, 720).expect("override");
+        let plan = video_configure_plan(&overridden).expect("overridden H.264 plan");
+        assert_eq!(
+            plan.get("width"),
+            Some(&crate::format_spec::FormatValue::Int32(1280))
+        );
+        assert_eq!(
+            plan.get("height"),
+            Some(&crate::format_spec::FormatValue::Int32(720))
+        );
+        let error = match VideoDecoder::new_with_dimensions(VideoCodec::H264, &H264_BASELINE_AVCC, 1280, 720) {
+            Ok(_) => panic!("host must not create an Android codec"),
+            Err(error) => error,
+        };
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+
+        // Lazy codecs derive their size from the bitstream; new_with_dimensions / reconfigure_with_dimensions reject.
+        for codec in [VideoCodec::Vp8, VideoCodec::Vp9, VideoCodec::H263] {
+            let error = match VideoDecoder::new_with_dimensions(codec, &[], 320, 240) {
+                Ok(_) => panic!("lazy codec must not accept explicit dimensions"),
+                Err(error) => error,
+            };
+            assert_eq!(error.category(), ErrorCategory::Invalid, "{codec:?}");
+            let mut decoder = VideoDecoder::new(codec, &[]).expect("lazy construction");
+            let error = decoder.reconfigure_with_dimensions(&[], 320, 240).unwrap_err();
+            assert_eq!(error.category(), ErrorCategory::Invalid, "{codec:?}");
+        }
     }
 }

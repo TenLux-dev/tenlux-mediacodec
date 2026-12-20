@@ -24,8 +24,9 @@
 //!   [`format_spec::VideoFormatSpec`] with arbitrary `csd-0..csd-N` buffers and extra `MediaFormat` fields, plus
 //!   [`format_spec::BufferSuffix`] / [`format_spec::FrameTransform`] trailers for audio and video payload buffers;
 //! * [`video_config`] — self-contained H.264/H.265 configuration-record, VP8/VP9 keyframe-header, H.263 picture
-//!   header, MPEG-4 Part 2 ESDS/VOL and AV1 `av1C` parsers that build the CSD buffers `MediaFormat` expects
-//!   (H.263 has no CSD; MPEG-4 `csd-0` is the ESDS `DecoderSpecificInfo`, not the whole `esds` box);
+//!   header, MPEG-4 Part 2 ESDS/VOL and AV1 `av1C`/Sequence Header OBU parsers that build the CSD buffers
+//!   `MediaFormat` expects (H.263 has no CSD; MPEG-4 `csd-0` is the ESDS `DecoderSpecificInfo`, not the whole
+//!   `esds` box; AV1 `csd-1` is the `configOBUs` bytes verbatim and supplies the coded size);
 //! * [`video_pixels`] — crop/stride/slice-height and vendor color-format aware I420 conversion;
 //! * [`audio_pcm`] — PCM timeline tracking and interleaved 16-bit/float to planar f32 conversion;
 //! * [`ffi`] — RAII over raw NDK handles, buffer guards and status checks.
@@ -36,8 +37,12 @@
 //!
 //! # Status
 //!
-//! Alpha. The host-testable core and the Android-compiled NDK paths are present, but this release has not been
-//! validated on a physical device. See `README.md` for the precise supported subset and limitations.
+//! Alpha. The host-testable core and the Android-compiled NDK paths are present. `0.5.0-alpha.1` was exercised on
+//! a Moto G60s (M8 device run: 10 of 11 requested codecs decoded real streams; high-level AV1 failed on a 0x0
+//! configure). AV1 now derives dimensions from a Sequence Header OBU in `configOBUs` or takes explicit dimensions
+//! and never sends 0x0; `0.5.0-alpha.2` was re-run on the same Moto for AV1: both high-level paths decoded 10/10
+//! frames at 320x240 through `c2.android.av1-dav1d.decoder`. See `README.md` for the precise supported subset and
+//! limitations.
 
 pub mod audio_decoder;
 pub mod audio_formats;
@@ -74,15 +79,16 @@ pub use format_spec::{
     csd_key,
 };
 pub use video_config::{
-    Av1CodecConfiguration, CodingIndependentCodePoints, ColorMetadata, H263PictureHeader, H263PictureType,
-    H263SourceFormat, Mpeg4VolHeader, Size, VideoCodec, VideoConfig, av1_configuration_from_codec_configuration,
-    frame_nal_units, h263_configuration_from_picture_header, h263_picture_header,
-    h263_starts_with_picture_start_code, mpeg4_configuration_from_codec_private, mpeg4_configuration_from_esds,
-    parse_av1_codec_configuration, parse_av1_configuration, parse_esds_decoder_specific_info,
-    parse_h264_configuration, parse_h265_configuration, parse_mpeg4_configuration, parse_mpeg4_vol,
-    parse_video_configuration, vp8_configuration_from_keyframe, vp9_configuration_from_keyframe,
+    Av1CodecConfiguration, Av1SequenceHeader, CodingIndependentCodePoints, ColorMetadata, H263PictureHeader,
+    H263PictureType, H263SourceFormat, Mpeg4VolHeader, Size, VideoCodec, VideoConfig,
+    av1_configuration_from_codec_configuration, av1_sequence_header_from_obus, frame_nal_units,
+    h263_configuration_from_picture_header, h263_picture_header, h263_starts_with_picture_start_code,
+    mpeg4_configuration_from_codec_private, mpeg4_configuration_from_esds, parse_av1_codec_configuration,
+    parse_av1_configuration, parse_av1_sequence_header, parse_esds_decoder_specific_info, parse_h264_configuration,
+    parse_h265_configuration, parse_mpeg4_configuration, parse_mpeg4_vol, parse_video_configuration,
+    vp8_configuration_from_keyframe, vp9_configuration_from_keyframe,
 };
-pub use video_decoder::{DecodedVideoFrame, QueueOutcome, VideoDecoder};
+pub use video_decoder::{DecodedVideoFrame, QueueOutcome, VideoDecoder, video_configure_plan};
 pub use video_pixels::{I420PlaneLayout, OutputColorFormat, OutputLayout, copy_output_to_i420};
 pub use vorbis::{
     VORBIS_AOSP_TRAILER_LENGTH, VORBIS_IDENTIFICATION_HEADER_LENGTH, VORBIS_SETUP_HEADER_MIN_LENGTH,

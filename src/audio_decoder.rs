@@ -33,6 +33,10 @@ pub const OPUS_SEEK_PREROLL_NS: u64 = 80_000_000;
 
 /// Converts `OpusHead::pre_skip` samples at 48 kHz to codec-delay nanoseconds. This matches AOSP
 /// `MyOpusExtractor::verifyOpusHeader`: `pre_skip * 1_000_000_000ll / 48000` (integer division, truncating).
+///
+/// The result is **not** a fixed `8_000_000`: that value is only what `pre_skip == 384` yields. Typical libopus
+/// streams carry `pre_skip == 312`, giving `6_500_000` ns (M8 Moto run, both decoded to exactly N*960 - pre_skip
+/// samples). Always derive `csd-1` from the actual `OpusHead::pre_skip`.
 pub const fn opus_codec_delay_ns(pre_skip: u16) -> u64 {
     pre_skip as u64 * 1_000_000_000 / OPUS_SAMPLE_RATE as u64
 }
@@ -872,8 +876,11 @@ pub struct OpusMediaFormatSpec {
 /// The three codec-specific buffers follow Android's MediaCodec "Codec-specific Data" table for Opus:
 /// `csd-0` = raw `OpusHead`, `csd-1` = pre-skip/codec delay in nanoseconds (`pre_skip * 1e9 / 48000`, native-order
 /// `u64`; it overrides the pre-skip in `OpusHead`), `csd-2` = seek pre-roll in nanoseconds (80 ms =
-/// [`OPUS_SEEK_PREROLL_NS`], native-order `u64`). AOSP `MyOpusExtractor::verifyOpusHeader` writes exactly these
-/// three buffers, and `C2SoftOpusDec` consumes them as codec-config input buffers.
+/// [`OPUS_SEEK_PREROLL_NS`], native-order `u64`). `csd-1` is computed from the header's `pre_skip`, not a fixed
+/// constant: `pre_skip == 384` gives `8_000_000`, while the typical libopus `pre_skip == 312` gives `6_500_000`
+/// (M8 Moto run: both decoded correctly, 48576 and 48648 samples respectively). `csd-2` stays `80_000_000` in
+/// both cases. AOSP `MyOpusExtractor::verifyOpusHeader` writes exactly these three buffers, and `C2SoftOpusDec`
+/// consumes them as codec-config input buffers.
 pub fn opus_media_format_description(head: &OpusHead, request_float_samples: bool) -> OpusMediaFormatSpec {
     OpusMediaFormatSpec {
         mime: MIME_OPUS,
@@ -890,8 +897,10 @@ pub fn opus_media_format_description(head: &OpusHead, request_float_samples: boo
 /// MediaCodec Opus contract:
 /// - `csd-0` = complete raw `OpusHead` packet (including the family-1 channel mapping table);
 /// - `csd-1` = pre-skip/codec delay in nanoseconds, unsigned 64-bit native-order, computed from `pre_skip` as
-///   `pre_skip * 1_000_000_000 / 48000` (overrides the header's pre-skip);
-/// - `csd-2` = seek pre-roll in nanoseconds, unsigned 64-bit native-order (80 ms = 80,000,000 ns).
+///   `pre_skip * 1_000_000_000 / 48000` (overrides the header's pre-skip). This is `8_000_000` only for
+///   `pre_skip == 384`; a typical libopus stream with `pre_skip == 312` gets `6_500_000`. It is not always
+///   8_000_000 — compute it from the header;
+/// - `csd-2` = seek pre-roll in nanoseconds, unsigned 64-bit native-order (80 ms = 80,000,000 ns, constant).
 ///
 /// `sample-rate` is always 48000 and `channel-count` comes from the header; optionally requests float
 /// `pcm-encoding`. AOSP's `C2SoftOpusDec` turns `csd-1` into `mSamplesToDiscard = codecDelay` and discards the

@@ -2,8 +2,13 @@
 
 Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec decoding** over the NDK ByteBuffer API.
 
-> **Status: alpha.** The pure Rust core is covered by host tests (87) and the Android target compiles, but this
-> release has not yet been validated on a physical device. Pin an exact version and expect API changes.
+> **Status: alpha.** The pure Rust core is covered by host tests (93) and the Android target compiles.
+> `0.5.0-alpha.1` was exercised on a Moto G60s (Android 12; M8 device run, 2026-12-21): 10 of the 11 requested
+> codecs decoded real streams through the public API (AAC, Opus, VP8, H.263, MPEG-4 Part 2, FLAC, MP3, AMR-NB/WB,
+> Vorbis, plus H.264 as a video control); high-level AV1 was the one failure (0x0 configure). `0.5.0-alpha.2`
+> fixes AV1 and was re-run on the same Moto: `VideoDecoder::new(Av1, av1C)` and
+> `VideoDecoder::new_with_dimensions(Av1, av1C, 320, 240)` each decoded all 10/10 frames at 320x240 from
+> `c2.android.av1-dav1d.decoder` (10 × 115200 bytes, PTS 0..900000). Pin an exact version and expect API changes.
 
 > AV1 (`video/av01`, `av1C` CSD), Opus (`audio/opus`, `csd-0` = full `OpusHead`, `csd-1` = codec delay/pre-skip
 > in ns, `csd-2` = seek pre-roll in ns) and VP8 (`video/x-vnd.on2.vp8`, lazy from the first keyframe like VP9) work
@@ -11,22 +16,37 @@ Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec d
 > `decoder_is_available` is the availability gate and host stubs return clear `NotImplemented` errors (the FFmpeg
 > fallback stays engine-side, not in this crate).
 >
+> AV1 dimensions: `VideoDecoder::new(Av1, av1C)` reads the coded width/height from a Sequence Header OBU in the
+> `av1C` `configOBUs` (the usual FFmpeg/libaom MP4 layout; the M8 sample's `av1C` yields 320x240). When the record
+> has no sequence header, `VideoDecoder::new_with_dimensions(Av1, av1C, width, height)` takes the container's
+> track size. A 0x0 AV1 `MediaFormat` is never sent to MediaCodec: `c2.android.av1-dav1d.decoder` on the Moto
+> rejected `width=0,height=0` with EINVAL in M8, while the same 10-sample 320x240 stream decoded 10/10 through the
+> public `ffi` path with explicit dimensions. In the M10 repeat of `0.5.0-alpha.2`, both high-level paths above
+> decoded 10/10 frames (320x240, 1152000 bytes, PTS 0..900000) through `c2.android.av1-dav1d.decoder`, and `new`
+> with a header-only `av1C` (no `configOBUs`/sequence header) was rejected on-device with `Invalid` and the hint
+> instead of reaching MediaCodec.
+>
 > FLAC (`audio/flac`, canonical 42-byte `fLaC` + STREAMINFO `csd-0`), MP3 (`audio/mpeg`, CSD-less MPEG audio
 > frames) and AMR-NB/AMR-WB (`audio/3gpp`, `audio/amr-wb`, CSD-less storage-format ToC frames) have parsers,
 > `MediaFormat` descriptions and high-level decoders too. They share the AAC/Opus PCM pipeline and the same
-> `decoder_is_available(mime)` gate. Device decoding of the new formats has not been tested yet.
+> `decoder_is_available(mime)` gate. On the Moto G60s (M8) FLAC, MP3, AMR-NB/WB and Vorbis decoded real streams
+> through the public decoders: FLAC/AMR/Vorbis via `c2.android.*`, MP3 via vendor `OMX.MTK.AUDIO.DECODER.MP3`.
 >
 > H.263 (`video/3gpp`, no CSD; configured lazily from the first intra picture header, including the baseline
 > SQCIF/QCIF/CIF/4CIF/16CIF source formats and the H.263+ custom picture format) and MPEG-4 Part 2
 > (`video/mp4v-es`, `csd-0` = the ESDS `DecoderSpecificInfo` VOS/VOL bytes, width/height parsed from a rectangular
-> VOL) have parsers and `VideoDecoder` paths too. Neither has been tested on a device yet. On the Moto G60s,
-> `video/mp4v-es` is served only by vendor `c2.mtk.mpeg4.decoder` (AOSP `c2.android.mpeg4.decoder` is disabled), so
-> the MPEG-4 path there depends on that vendor decoder.
+> VOL) have parsers and `VideoDecoder` paths too. Both decoded on the Moto G60s in M8 through vendor MTK
+> decoders (`c2.mtk.h263.decoder`; `video/mp4v-es` is served only by `c2.mtk.mpeg4.decoder`, AOSP
+> `c2.android.mpeg4.decoder` is disabled there).
 >
 > Vorbis (`audio/vorbis`, `csd-0` = 30-byte identification header, `csd-1` = setup header, comment header never
 > sent) has parsers, a `MediaFormat` description and `VorbisDecoder` with a configurable AOSP C2 `numPageFrames`
-> buffer trailer (`VorbisBufferPolicy`, default `-1`, or `None`/`Value(i32)`/custom suffix). It has not been
-> tested on a device; AOSP's trailer is an undocumented C2 contract and vendor decoders may differ.
+> buffer trailer (`VorbisBufferPolicy`, default `-1`, or `None`/`Value(i32)`/custom suffix). Device-verified on
+> the Moto G60s (M8) with AOSP `c2.android.vorbis.decoder`: the default `AospNumPageFramesMinusOne` decoded the
+> full stream (48704 samples). `None` and `Value(1)` must **not** be used on AOSP C2: they gave truncated output
+> (18766 and 48 samples) with a premature EOS and no NDK error; they are for vendor/other environments whose
+> decoder does not require the trailer. AOSP's trailer is an undocumented C2 contract and vendor decoders may
+> differ.
 >
 > For data the crate cannot infer, the public extensible API (`AudioFormatSpec`, `VideoFormatSpec`, `BufferSuffix`,
 > `FrameTransform`) lets a caller supply its own MIME, dimensions, PCM encoding, zero-to-N CSD buffers, extra
@@ -43,7 +63,8 @@ feature. On other targets the same public API compiles, codec constructors retur
 - **Video decoding** — H.264 (Baseline/Main/Extended/High, 8-bit 4:2:0), H.265 (Main, 8-bit 4:2:0), VP8 (8-bit
   4:2:0, no CSD, configured lazily from the first keyframe header including its coded width/height), VP9 (profile 0,
   8-bit 4:2:0, configured lazily from the first keyframe), AV1 (8-bit 4:2:0 via an `av1C` configuration record;
-  the first frame's output format supplies the picture size), H.263 (`video/3gpp`: no CSD, configured lazily from
+  width/height come from a Sequence Header OBU in `configOBUs` or from explicit `new_with_dimensions` — 0x0 is
+  rejected before MediaCodec), H.263 (`video/3gpp`: no CSD, configured lazily from
   the first intra picture's header; baseline SQCIF/QCIF/CIF/4CIF/16CIF and H.263+ `UFEP=1` fixed/custom `CPFMT`
   sizes) and MPEG-4 Part 2 (`video/mp4v-es`: `csd-0` = ESDS `DecoderSpecificInfo`, rectangular VOL width/height
   when present, VOP access units submitted whole).
@@ -65,7 +86,9 @@ feature. On other targets the same public API compiles, codec constructors retur
   `csd-0` = the complete raw `OpusHead` packet;
   `csd-1` = pre-skip/codec delay in nanoseconds, unsigned 64-bit native-order, computed as
   `pre_skip * 1_000_000_000 / 48000` (the same formula as AOSP `MyOpusExtractor::verifyOpusHeader`; it overrides the
-  pre-skip in the identification header);
+  pre-skip in the identification header). `csd-1` is derived from the header, **not always 8,000,000**: that value
+  is only for `pre_skip = 384`; a typical libopus stream with `pre_skip = 312` gets `6_500_000`. The M8 Moto run
+  decoded both correctly (48576 = 51×960 − 384 and 48648 = 51×960 − 312 samples);
   `csd-2` = seek pre-roll in nanoseconds, unsigned 64-bit native-order (80 ms = 80,000,000 ns, matching AOSP
   `OggExtractor.cpp`'s `kOpusSeekPreRollUs = 80000` and RFC 7845).
   AOSP's `C2SoftOpusDec` consumes these three buffers as codec-config input, converts `csd-1` to `mCodecDelay` and
@@ -94,7 +117,11 @@ feature. On other targets the same public API compiles, codec constructors retur
   taken from the first frame header; AOSP's soft decoder can update them from the first frame and reports
   `OutputFormatChanged`. The input is whole MPEG audio frames with their headers; ID3v1/v2, APE tags, junk before
   the sync word and container framing are not handled or skipped. MP3 is decoded as 16-bit PCM only (float is
-  never requested from AOSP's soft decoder).
+  never requested from AOSP's soft decoder). Gapless/decoder-delay handling is **per decoder** and the crate
+  applies no extra trim: on the Moto G60s the platform selected vendor `OMX.MTK.AUDIO.DECODER.MP3`, which
+  compensated its 529-sample delay itself (M8: 49007 = 49536 − 529 samples from a 43-frame 48 kHz stream). AOSP's
+  soft decoder also subtracts its 529-sample delay from the first output and appends 529 zero samples at EOS
+  itself. Do not subtract 529 samples again on top, and expect different counts from a different MP3 decoder.
 - **AMR-NB / AMR-WB decoding** — `AmrDecoder` drives `audio/3gpp` (8000 Hz mono) and `audio/amr-wb` (16000 Hz
   mono) with no codec-specific data. The input is one storage-format AMR frame per call: the one-byte ToC
   (`FM = (toc >> 3) & 0x0F`) followed by the packed speech bits. `amr_frame_size` returns the table-derived
@@ -114,8 +141,12 @@ feature. On other targets the same public API compiles, codec constructors retur
   shared pipeline converts to planar f32. Each `queue` takes one raw Vorbis audio packet (the Ogg packet payload, no
   Ogg page framing) and appends the `VorbisBufferPolicy` trailer: the default `AospNumPageFramesMinusOne` appends a
   native-endian `int32_t -1`, which AOSP C2 reads from the last four bytes of every audio buffer; `None` disables
-  it and `Value(i32)`, `queue_with_suffix` or `queue_with_transform` supply custom bytes. `set_policy` changes it at
-  any time; `reconfigure`, `flush`, `drain` and `release` follow the shared engine. No device test.
+  the trailer and `Value(i32)`, `queue_with_suffix` or `queue_with_transform` supply custom bytes. `set_policy`
+  changes it at any time; `reconfigure`, `flush`, `drain` and `release` follow the shared engine.
+  **AOSP C2 needs the default:** on the Moto G60s (M8, `c2.android.vorbis.decoder`) the default policy decoded the
+  stream fully (48704 samples, 24 blocks), while `None` gave only 18766 samples (10 blocks) and `Value(1)` gave
+  48 samples (1 block), both with a premature EOS and no NDK error. `None`/`Value`/custom trailers are for
+  vendor or other environments whose decoder does not require the AOSP C2 trailer; do not use them on AOSP C2.
 - **Audio codec helpers** — `AudioCodec` enumerates AAC, Opus, FLAC, MP3, AMR-NB, AMR-WB and Vorbis with `mime()`,
   `from_mime()` and `is_available()` (a thin wrapper over `decoder_is_available`). `FlacMediaFormatSpec`,
   `Mp3MediaFormatSpec`, `AmrMediaFormatSpec` and `VorbisMediaFormatSpec` expose the exact NDK-independent
@@ -151,7 +182,7 @@ feature. On other targets the same public API compiles, codec constructors retur
 | H.265 | `video/hevc` | `VideoDecoder::new(H265, hvcC)`; in-band VPS/SPS/PPS reconfigure | `csd-0` = Annex-B VPS/SPS/PPS | as above | 8-bit Main 4:2:0 only |
 | VP8 | `video/x-vnd.on2.vp8` | lazy from first keyframe (`vp8_configuration_from_keyframe`) | none | whole access unit | 8-bit 4:2:0; keyframe header gives width/height |
 | VP9 | `video/x-vnd.on2.vp9` | lazy from first keyframe (`vp9_configuration_from_keyframe`) | none | whole access unit | 8-bit 4:2:0 profile 0 |
-| AV1 | `video/av01` | `VideoDecoder::new(Av1, av1C)`; size from output format | `csd-0` = `av1C`, `csd-1` = configOBUs if version 1 | whole access unit | 8-bit 4:2:0; `coded_size` is 0x0 until the first output |
+| AV1 | `video/av01` | `VideoDecoder::new(Av1, av1C)` (width/height from a Sequence Header OBU in `configOBUs`), or `VideoDecoder::new_with_dimensions(Av1, av1C, width, height)`; `reconfigure_with_dimensions` for a new record/track size | `csd-0` = `av1C`; `csd-1` = `configOBUs` verbatim (all bytes after the record header, no length prefix) if version 1 | whole access unit | 8-bit 4:2:0; 0x0 dimensions are rejected with `Invalid` before MediaCodec, so the no-dimensions constructor needs a sequence header in `configOBUs` |
 | H.263 | `video/3gpp` | lazy from first intra picture (`h263_configuration_from_picture_header`); `VideoDecoder::new(H263, &[])` | none (`csd` empty) | whole H.263 byte-stream access unit starting with PSC | baseline short header + H.263+ `UFEP=1` fixed/custom `CPFMT`; first picture must be intra; PB/B/EI/EP rejected; no in-band size changes; keyframe flag from container |
 | MPEG-4 Part 2 | `video/mp4v-es` | `VideoDecoder::new(Mpeg4, dsi)` where `dsi` is the ESDS `DecoderSpecificInfo` from `parse_esds_decoder_specific_info`; `mpeg4_configuration_from_esds` combines extraction and config building | `csd-0` = decoder-specific info (VOS/VOL bytes), never the whole `esds` | whole VOP byte-stream access unit | width/height parsed from a rectangular VOL if present, else 0x0; VOS-only DSI accepted with 0x0; non-rectangular VOL `NotImplemented`; in-band VOL/size change not handled; keyframe from container; on Moto vendor MTK only |
 
@@ -175,15 +206,22 @@ the effective list: `c2.android.mpeg4.decoder` exists in the XML but is `enabled
 
 `Vorbis` (`audio/vorbis`) is implemented with the AOSP C2 trailer made configurable: the default
 `VorbisBufferPolicy::AospNumPageFramesMinusOne` appends native-endian `int32_t -1` to every queued audio packet
-because AOSP `C2SoftVorbisDec` reads the last four input bytes as `numPageFrames` (`-1` = do not limit);
-`VorbisBufferPolicy::None`, `Value(i32)`, `queue_with_suffix` and `FrameTransform` cover vendor decoders that expect
-raw packets or a different trailer. This trailer is an AOSP implementation detail, not part of the documented
-MediaCodec CSD table, and has not been verified on a device. Availability for every row is
-`decoder_is_available(mime)` (or `AudioCodec::is_available()`); only positive probe results are cached. The M0
-inventory (`dumpsys media.player` on Moto G60s, SDK 31) found AOSP `c2.android.*` decoders advertised for all seven
-MIME types above (including `c2.android.vorbis.decoder`); MP3 is also advertised by vendor
-`OMX.MTK.AUDIO.DECODER.MP3` with a better rank (6 vs 8), so on that device the platform may pick the vendor MP3
-decoder. Being advertised in `dumpsys` is not a decode test.
+because AOSP `C2SoftVorbisDec` reads the last four input bytes as `numPageFrames` (`-1` = do not limit).
+**AOSP C2 needs that default:** the M8 Moto G60s run with `c2.android.vorbis.decoder` decoded 48704 samples with
+`AospNumPageFramesMinusOne`, while `None` gave only 18766 samples and `Value(1)` gave 48 samples, both truncated
+with a premature EOS and no NDK error. `VorbisBufferPolicy::None`, `Value(i32)`, `queue_with_suffix` and
+`FrameTransform` are therefore for vendor/other decoders that expect raw packets or a different trailer, not for
+AOSP C2. This trailer is an AOSP implementation detail, not part of the documented MediaCodec CSD table.
+Availability for every row is `decoder_is_available(mime)` (or `AudioCodec::is_available()`); only positive probe
+results are cached. The M0 inventory (`dumpsys media.player` on Moto G60s, SDK 31) found AOSP `c2.android.*`
+decoders advertised for all seven MIME types above (including `c2.android.vorbis.decoder`); MP3 is also advertised
+by vendor `OMX.MTK.AUDIO.DECODER.MP3` with a better rank (6 vs 8), so on that device the platform may pick the
+vendor MP3 decoder. The M8 device run then decoded real streams through the public API on the Moto G60s: AAC
+(`c2.android.aac`), Opus (`c2.android.opus`), FLAC (`c2.android.flac`), MP3 (vendor `OMX.MTK.AUDIO.DECODER.MP3`,
+which compensated the 529-sample delay itself: 49007 = 49536 − 529), AMR-NB/WB (`c2.android.amrnb`/`amrwb`),
+Vorbis (`c2.android.vorbis.decoder`, default policy), VP8 (MTK), H.263 (MTK), MPEG-4 Part 2 (vendor MTK), H.264
+(vendor MTK control). AV1 was the one high-level failure in that run (0x0 configure); it is what 0.5.0-alpha.2
+fixes. See `M8-DEVICE-TEST-050.md` for the full evidence.
 
 ## Extending / custom data
 
@@ -265,19 +303,26 @@ rates/channels and negative video dimensions.
 - AAC input is a raw access unit plus an AudioSpecificConfig (ADTS framing is not parsed here). Opus input is raw
   Opus packets plus the raw `OpusHead` packet: Ogg/WebM demuxing is not part of this crate, ISOBMFF `dOps` (a
   different layout) must be converted to `OpusHead` by the caller, and mapping families above 1 are rejected with
-  `NotImplemented`. The codec delay is signalled through `csd-1` as the Android table requires; decoders that
-  ignore `csd-1` (or use a different pre-skip convention) are not compensated by this crate. Vorbis input is the
-  raw identification/setup/comment packets and raw audio packets: Ogg page demuxing, lacing, CRC and granule
-  positions, as well as Matroska `XiphExtradata` or MP4 `esds` unpacking, belong to the caller.
+  `NotImplemented`. The codec delay is signalled through `csd-1` as `pre_skip * 1e9 / 48000` (so `6_500_000` for
+  the typical `pre_skip = 312`, `8_000_000` only for `384`); decoders that ignore `csd-1` (or use a different
+  pre-skip convention) are not compensated by this crate. Vorbis input is the raw identification/setup/comment
+  packets and raw audio packets: Ogg page demuxing, lacing, CRC and granule positions, as well as Matroska
+  `XiphExtradata` or MP4 `esds` unpacking, belong to the caller. On AOSP C2 Vorbis needs the default
+  `numPageFrames = -1` trailer; `None`/`Value` are for vendor decoders only (see the Vorbis limits below).
 - No container demuxers or tag parsers: MP3 input must already be clean, whole MPEG audio frames (ID3v1/v2, APE
   tags, junk before the sync word and container framing are not stripped; ID3v2 input returns `NotImplemented`,
   other non-frame input `Corrupted`). FLAC input is the `fLaC` metadata stream or a bare STREAMINFO for
   `csd-0`, plus raw FLAC frames; Ogg pages and other FLAC metadata blocks are not forwarded or decoded by this
   crate. AMR input is storage-format frames without the `#!AMR`/`#!AMR-WB` file magic or 3GP/ISOBMFF framing.
   Demuxing belongs to the caller/engine.
-- No 10-bit, 4:2:2 or 4:4:4 video, and no RGB output. AV1 support is the 8-bit 4:2:0 `av1C` parser/CSD builder plus
-  the lazy-size decode path only; 10-bit AV1 is rejected with `NotImplemented`. H.265 Main 10 and other unsupported
-  profiles are rejected with `NotImplemented`.
+- No 10-bit, 4:2:2 or 4:4:4 video, and no RGB output. AV1 support is 8-bit 4:2:0 `av1C` parsing/CSD building plus
+  dimensions from a Sequence Header OBU in `configOBUs` (or explicit `new_with_dimensions`/`VideoConfig::with_dimensions`);
+  the sequence-header parser reads only up to the coded width/height and skips timing/decoder-model/operating-point
+  fields structurally. 10-bit AV1 is rejected with `NotImplemented`. An `av1C` without a sequence header in
+  `configOBUs` has unknown (0x0) size and `VideoDecoder::new` rejects it with `Invalid` and a hint; the decoder is
+  not configured lazily from the first frame, so pass the track size or extract it from the first temporal unit
+  with `av1_sequence_header_from_obus`. In-band AV1 size changes are not detected (rebuild with
+  `reconfigure_with_dimensions`). H.265 Main 10 and other unsupported profiles are rejected with `NotImplemented`.
 - No H.265 enhancement layers / Dolby Vision, and no HDR mastering/display metadata or HDR10+ extraction.
 - H.264, H.265 and VP9 CICP is extracted from the bitstream (for H.265 the VUI colour description is parsed past
   scaling lists, PCM, short-term reference picture sets and long-term reference pictures). HDR mastering/CTA/SEI
@@ -288,7 +333,8 @@ rates/channels and negative video dimensions.
   improved PB-frames, B/EI/EP pictures return `NotImplemented`, and a `UFEP=0` intra header cannot supply the size
   on the first picture. Optional H.263+ coding modes are not interpreted. Width/height are taken once from the first
   intra picture; later picture-size changes are not detected and no CSD is ever sent. `reconfigure` is `Invalid`
-  for H.263 (create a new decoder). The keyframe flag is the container's. No device test.
+  for H.263 (create a new decoder). The keyframe flag is the container's. Decoded on the Moto G60s in M8 through
+  the vendor MTK H.263 decoder (176x144 intra stream); PB/B/EI/EP modes remain untested on a device.
 - MPEG-4 Part 2 limits: `parse_esds_decoder_specific_info` extracts only the first `DecoderSpecificInfo` (tag
   `0x05`) under `DecoderConfigDescriptor` (tag `0x04`) inside `ES_Descriptor` (tag `0x03`), accepting an `esds`
   box, a FullBox payload (version 0) or a bare `ES_Descriptor`; `objectTypeIndication` is not validated there. `csd-0` is
@@ -296,27 +342,32 @@ rates/channels and negative video dimensions.
   VOS-only DSI gives 0x0 sizes. In-band VOL headers and mid-stream size changes are not detected; B-frame/reorder
   handling is not implemented (`reorder_frames = 0`, keyframe flag from the container). On the Moto G60s only
   vendor `c2.mtk.mpeg4.decoder` serves `video/mp4v-es` (AOSP `c2.android.mpeg4.decoder` is disabled; AOSP's soft
-  decoder covers Simple profile), and Advanced Simple tools/B-frames depend on that vendor decoder. No device test.
+  decoder covers Simple profile), and Advanced Simple tools/B-frames depend on that vendor decoder. Simple-profile
+  VOS/VOL DSI (csd-0) decoded a 320x240 stream on the Moto G60s in M8 through that vendor decoder; VOS-only 0x0
+  sizing and Advanced Simple tools remain untested.
 - Alpha simplifications: video output has no reference-only intent tracking and no frame pool (each frame allocates
   its own I420 `Vec`). Missing platform decoders are probed on each call, while successful probes are cached.
 - FLAC limits: STREAMINFO sample rate 1..655350 Hz, 1..8 channels, bits per sample 8/16/24/32 (other values are
   `Corrupted`). Only the canonical `fLaC` + STREAMINFO `csd-0` is emitted; VORBIS_COMMENT/PADDING/PICTURE blocks
   in an input `fLaC` stream are not copied. The crate does not verify FLAC MD5 signatures (AOSP disables MD5
   checking too). PCM16 or float only, per AOSP `C2SoftFlacDec`; 8/24/32-bit streams are converted by the
-  platform decoder to the requested output encoding, which was not measured on a device. One raw frame per
-  input buffer (AOSP soft does not support several FLAC frames in one buffer).
+  platform decoder to the requested output encoding, which was not measured on a device (M8 used a standard
+  16-bit 48 kHz stereo FLAC, decoded 48000/2 through `c2.android.flac` with the canonical 42-byte `csd-0`). One
+  raw frame per input buffer (AOSP soft does not support several FLAC frames in one buffer).
 - MP3 limits: header parsing covers MPEG-1, MPEG-2 and MPEG-2.5 Layer I/II/III; free-format bitrate frames
   (bitrate index 0) return `NotImplemented`; reserved fields return `Corrupted`. One whole frame per input
-  buffer (a buffer with two frames or trailing bytes is rejected). AOSP's soft MP3 decoder subtracts its
-  529-sample output delay from the first decoded output and appends 529 zero samples at end of stream itself;
-  this crate does no extra gapless trimming and does not compensate vendor decoders (the Moto G60s vendor MP3
-  decoder may behave differently). Layer I/II decoding was not device-tested; ordinary Layer III frames are the
-  target.
+  buffer (a buffer with two frames or trailing bytes is rejected). **Gapless is per decoder:** AOSP's soft MP3
+  decoder subtracts its 529-sample output delay from the first decoded output and appends 529 zero samples at end
+  of stream itself. On the Moto G60s the platform picked vendor `OMX.MTK.AUDIO.DECODER.MP3`, and M8 showed it
+  compensated the 529-sample delay itself: 49007 = 49536 − 529 samples from a 43-frame MPEG-1 Layer III 48 kHz
+  stream. This crate does no extra gapless trimming and does not compensate vendor decoders; do not subtract 529
+  again on top. Layer I/II decoding was not device-tested; ordinary Layer III frames are the target.
 - AMR limits: one storage-format frame per input buffer; no file magic, no 3GP/ISOBMFF framing. NB accepts frame
   types 0..=11 and 15 (no data); WB accepts 0..=9, 14 (speech lost) and 15 (no data); reserved types (NB 12..=14,
   WB 10..=13) return `Corrupted`, as do truncated frames, trailing bytes after a frame and the file magic. On
   AOSP, SID/speech-lost/no-data frames produce silence, and WB output has its two least-significant bits
-  cleared (14-bit output); neither was verified on a device. 160/320 samples per 20 ms frame, mono.
+  cleared (14-bit output); neither was specifically verified on a device. M8 decoded real AMR-NB and AMR-WB
+  streams on the Moto G60s through `c2.android.amrnb` / `c2.android.amrwb` (160/320 samples per 20 ms frame, mono).
 - Vorbis limits: raw packets only (no Ogg page/lacing/CRC/granule handling, no Matroska `XiphExtradata` or MP4
   `esds` unpacking). Setup-header validation is minimal (packet type, `"vorbis"` magic, non-empty body only): a
   corrupt setup payload passes the parser and fails later when the platform decoder parses `csd-1` at configure or
@@ -325,15 +376,25 @@ rates/channels and negative video dimensions.
   wants float must be driven through `AudioFormatSpec`/the `ffi` raw path). The default `csd-0` is the canonical
   first 30 bytes of the identification packet (trailing bytes are dropped); the comment header is never placed in
   CSD. The default buffer trailer is the AOSP C2 `numPageFrames = -1` contract, which is not part of the documented
-  MediaCodec CSD table; vendor decoders may expect raw packets (`VorbisBufferPolicy::None`) or another trailer
-  (`Value(i32)`, `queue_with_suffix`, `FrameTransform`). Non-negative `numPageFrames` values need knowledge of Ogg
-  page framing, which this crate does not parse. No gapless/comment/granule timing handling. Not device-tested.
-- Not tested on a device in this change (host tests and the aarch64 Android compile check only). Vendor decoder
-  quirks beyond those inherited from Ladybird's reviewed implementation may still surface; in particular the
-  VP8/AV1/H.263 lazy paths, the MPEG-4 Part 2 CSD/VOL/ESDS path, Opus `OpusHead`/three-buffer CSD/decode loop, and
-  the new FLAC/MP3/AMR/Vorbis decoders, the extensible format specs and the buffer-suffix path have no
-  physical-device validation yet. H.263/MPEG-4/FLAC/MP3/AMR/Vorbis availability on the Moto G60s is known only from
-  the `dumpsys` inventory, not from actual decoding; MPEG-4 Part 2 there is vendor MTK-only.
+  MediaCodec CSD table. **AOSP C2 requires it and only it:** on the Moto G60s (M8, `c2.android.vorbis.decoder`)
+  `AospNumPageFramesMinusOne` decoded 48704 samples (24 blocks), while `VorbisBufferPolicy::None` produced 18766
+  samples (10 blocks) and `Value(1)` produced 48 samples (1 block), both truncated with a premature EOS and no NDK
+  error. `None`, `Value(i32)`, `queue_with_suffix` and `FrameTransform` are for vendor/other decoders that do not
+  require the AOSP C2 trailer or expect a different one; do not use them on AOSP C2. Non-negative `numPageFrames`
+  values need knowledge of Ogg page framing, which this crate does not parse. No gapless/comment/granule timing
+  handling.
+- Device status for `0.5.0-alpha.2`: host tests (93), `cargo clippy --all-targets -- -D warnings`, the aarch64
+  Android compile check, plus an AV1-only repeat on the Moto G60s (M10, 2026-12-21). The M8 run covered
+  `0.5.0-alpha.1` on that Moto (AAC, Opus, VP8, H.263, MPEG-4 Part 2, FLAC, MP3, AMR-NB/WB, Vorbis and an H.264
+  control decoded; high-level AV1 failed on the 0x0 configure). The M10 repeat built the same harness against
+  `0.5.0-alpha.2` and ran only AV1: `av1` (17-byte `av1C` with the sequence header in `configOBUs`) and
+  `av1_explicit_dimensions` (4-byte header-only `av1C` + `new_with_dimensions(320, 240)`) both PASSED 10/10
+  frames at 320x240 through `c2.android.av1-dav1d.decoder` (115200 bytes per frame, PTS 0..900000, no FATAL/ANR/
+  MediaCodec errors); the header-only record with plain `new` was rejected on-device with `Invalid` and the hint.
+  The other `0.5.0-alpha.2` changes are documentation, tests and the AV1 code path only, so the M8 results for
+  the other codecs still stand, but they were not re-run with this build. Vendor quirks outside the M8/M10 streams
+  (other profiles, layer I/II MP3, H.263 optional modes, MPEG-4 Advanced Simple, 8/24/32-bit FLAC, AMR SID/lost
+  frames) remain unverified. MPEG-4 Part 2 on the Moto G60s is vendor MTK-only.
 
 ## Supported platform
 
@@ -348,10 +409,10 @@ rates/channels and negative video dimensions.
 From this directory:
 
 ```sh
-# Host: 87 tests (73 from 0.4.0-alpha.1 + 14 Vorbis/extensible-API tests), clippy clean.
+# Host: 93 tests (73 from 0.4.0-alpha.1 + 14 Vorbis/extensible-API + 6 AV1/M10), clippy clean.
 cargo check --all-targets
 cargo test --lib
-cargo clippy --lib -- -D warnings
+cargo clippy --all-targets -- -D warnings
 
 # Android cross-check (no device needed; set NDK paths for your machine).
 export ANDROID_HOME=/root/android-sdk
