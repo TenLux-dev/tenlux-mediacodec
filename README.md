@@ -2,13 +2,16 @@
 
 Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec decoding** over the NDK ByteBuffer API.
 
-> **Status: alpha.** The pure Rust core is covered by host tests (93) and the Android target compiles.
+> **Status: alpha.** The pure Rust core is covered by host tests (94) and the Android target compiles.
 > `0.5.0-alpha.1` was exercised on a Moto G60s (Android 12; M8 device run, 2026-12-21): 10 of the 11 requested
 > codecs decoded real streams through the public API (AAC, Opus, VP8, H.263, MPEG-4 Part 2, FLAC, MP3, AMR-NB/WB,
 > Vorbis, plus H.264 as a video control); high-level AV1 was the one failure (0x0 configure). `0.5.0-alpha.2`
 > fixes AV1 and was re-run on the same Moto: `VideoDecoder::new(Av1, av1C)` and
 > `VideoDecoder::new_with_dimensions(Av1, av1C, 320, 240)` each decoded all 10/10 frames at 320x240 from
-> `c2.android.av1-dav1d.decoder` (10 × 115200 bytes, PTS 0..900000). Pin an exact version and expect API changes.
+> `c2.android.av1-dav1d.decoder` (10 × 115200 bytes, PTS 0..900000). `0.5.0-alpha.3` is a QA follow-up: the MP3
+> header accessors are clarified (`Mp3FrameHeader::samples_per_frame()` primary, `total_samples_per_frame()`
+> added, `samples_per_channel()` kept as a deprecated alias) and the MP3 host-contract docs/tests are explicit;
+> no decoder behavior changed. Pin an exact version and expect API changes.
 
 > AV1 (`video/av01`, `av1C` CSD), Opus (`audio/opus`, `csd-0` = full `OpusHead`, `csd-1` = codec delay/pre-skip
 > in ns, `csd-2` = seek pre-roll in ns) and VP8 (`video/x-vnd.on2.vp8`, lazy from the first keyframe like VP9) work
@@ -113,11 +116,20 @@ feature. On other targets the same public API compiles, codec constructors retur
 - **MP3 decoding** — `Mp3Decoder` drives `audio/mpeg` with no codec-specific data (`mp3_media_format` never calls
   `set_csd`). `mp3_frame_header` parses the 4-byte MPEG audio header (sync word, MPEG-1/2/2.5, Layer I/II/III,
   bitrate table, sample rate, padding, channel mode, CRC flag) and computes the frame length and samples per
-  frame; `parse_mp3_frame` additionally requires exactly one whole frame. `sample-rate` and `channel-count` are
+  frame. `Mp3FrameHeader::samples_per_frame()` (the primary accessor, same value as the `samples_per_frame`
+  field) is the number of PCM samples **per channel** produced by one frame — 384 for Layer I, 1152 for Layer II
+  and MPEG-1 Layer III, 576 for MPEG-2/2.5 Layer III. It is not divided by the channel count: MPEG-1 Layer III
+  stereo yields 1152 samples on each of the two channels, and `total_samples_per_frame()` returns the total across
+  channels (2304 there, 1152 for mono). `samples_per_channel()` is kept as a deprecated alias for
+  `samples_per_frame()` with the same value and clarified docs. `parse_mp3_frame` additionally requires exactly
+  one whole frame. `sample-rate` and `channel-count` are
   taken from the first frame header; AOSP's soft decoder can update them from the first frame and reports
   `OutputFormatChanged`. The input is whole MPEG audio frames with their headers; ID3v1/v2, APE tags, junk before
-  the sync word and container framing are not handled or skipped. MP3 is decoded as 16-bit PCM only (float is
-  never requested from AOSP's soft decoder). Gapless/decoder-delay handling is **per decoder** and the crate
+  the sync word and container framing are not handled or skipped. On non-Android hosts `Mp3Decoder::new`
+  validates the whole frame first and then returns `NotImplemented` for a valid frame, the same as
+  `FlacDecoder::new`/`OpusDecoder::new`/`AmrDecoder::new`/`VorbisDecoder::new`; a malformed or truncated frame, or
+  a buffer with trailing bytes, returns `Corrupted` before the NDK boundary on every target. MP3 is decoded as
+  16-bit PCM only (float is never requested from AOSP's soft decoder). Gapless/decoder-delay handling is **per decoder** and the crate
   applies no extra trim: on the Moto G60s the platform selected vendor `OMX.MTK.AUDIO.DECODER.MP3`, which
   compensated its 529-sample delay itself (M8: 49007 = 49536 − 529 samples from a 43-frame 48 kHz stream). AOSP's
   soft decoder also subtracts its 529-sample delay from the first output and appends 529 zero samples at EOS
@@ -356,7 +368,11 @@ rates/channels and negative video dimensions.
   raw frame per input buffer (AOSP soft does not support several FLAC frames in one buffer).
 - MP3 limits: header parsing covers MPEG-1, MPEG-2 and MPEG-2.5 Layer I/II/III; free-format bitrate frames
   (bitrate index 0) return `NotImplemented`; reserved fields return `Corrupted`. One whole frame per input
-  buffer (a buffer with two frames or trailing bytes is rejected). **Gapless is per decoder:** AOSP's soft MP3
+  buffer (a buffer with two frames or trailing bytes is rejected). The whole-frame length comes from the header
+  including the padding bit: `FF FB B0 00` (padding 0) declares 626 bytes, so a 627-byte buffer with that header
+  has one trailing byte and is `Corrupted`; a 627-byte frame needs the padding bit set (`FF FB B2 00`). On
+  non-Android hosts a valid whole frame returns `NotImplemented`; malformed/trailing-byte input is still
+  `Corrupted` before that NDK boundary. **Gapless is per decoder:** AOSP's soft MP3
   decoder subtracts its 529-sample output delay from the first decoded output and appends 529 zero samples at end
   of stream itself. On the Moto G60s the platform picked vendor `OMX.MTK.AUDIO.DECODER.MP3`, and M8 showed it
   compensated the 529-sample delay itself: 49007 = 49536 − 529 samples from a 43-frame MPEG-1 Layer III 48 kHz
@@ -383,8 +399,10 @@ rates/channels and negative video dimensions.
   require the AOSP C2 trailer or expect a different one; do not use them on AOSP C2. Non-negative `numPageFrames`
   values need knowledge of Ogg page framing, which this crate does not parse. No gapless/comment/granule timing
   handling.
-- Device status for `0.5.0-alpha.2`: host tests (93), `cargo clippy --all-targets -- -D warnings`, the aarch64
-  Android compile check, plus an AV1-only repeat on the Moto G60s (M10, 2026-12-21). The M8 run covered
+- Device status: `0.5.0-alpha.2` was checked with host tests (93), `cargo clippy --all-targets -- -D warnings`, the
+  aarch64 Android compile check, plus an AV1-only repeat on the Moto G60s (M10, 2026-12-21). `0.5.0-alpha.3`
+  only clarifies the MP3 header accessors/docs and adds host tests (94); it has no decoder behavior change and was
+  not run on a device. The M8 run covered
   `0.5.0-alpha.1` on that Moto (AAC, Opus, VP8, H.263, MPEG-4 Part 2, FLAC, MP3, AMR-NB/WB, Vorbis and an H.264
   control decoded; high-level AV1 failed on the 0x0 configure). The M10 repeat built the same harness against
   `0.5.0-alpha.2` and ran only AV1: `av1` (17-byte `av1C` with the sequence header in `configOBUs`) and
@@ -409,7 +427,7 @@ rates/channels and negative video dimensions.
 From this directory:
 
 ```sh
-# Host: 93 tests (73 from 0.4.0-alpha.1 + 14 Vorbis/extensible-API + 6 AV1/M10), clippy clean.
+# Host: 94 tests (73 from 0.4.0-alpha.1 + 14 Vorbis/extensible-API + 6 AV1/M10 + 1 MP3/M9), clippy clean.
 cargo check --all-targets
 cargo test --lib
 cargo clippy --all-targets -- -D warnings

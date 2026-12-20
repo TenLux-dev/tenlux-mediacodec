@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.5.0-alpha.3] — 2026-12-21
+
+> Prepared as `0.5.0-alpha.3` (2026-12-21) as the M7 QA follow-up (see `M7-QA-REVIEW-050.md`). Host-tested
+> (94 tests) and Android-compiled; **not published yet** — the lead publishes in the M9 wrap-up. No decoder
+> behavior changed; only the MP3 header accessor names/docs/tests and the MP3 host-contract wording.
+
+### Changed / Deprecated
+- **`Mp3FrameHeader` accessors clarified.** `samples_per_frame()` is now the primary accessor (returns the
+  `samples_per_frame` field: PCM samples per channel per frame — 384 for Layer I, 1152 for Layer II and MPEG-1
+  Layer III, 576 for MPEG-2/2.5 Layer III). Added `total_samples_per_frame()` =
+  `samples_per_frame * channel_count` (2304 for MPEG-1 Layer III stereo, 1152 for mono).
+  `samples_per_channel()` is kept for backward compatibility, still returns the same per-channel value, and is
+  now `#[deprecated(since = "0.5.0-alpha.3")]` pointing to `samples_per_frame()`. It is not
+  `samples_per_frame / channel_count`: both channels carry the full 1152 samples (the M7 QA note expected 576 for
+  stereo; that would be wrong — 576 is one MPEG-1 Layer III granule, two granules make the 1152-sample frame).
+  The public `samples_per_frame` field is unchanged.
+- **MP3 host contract docs clarified (no code change).** `Mp3Decoder::new` validates exactly one whole frame and
+  then returns `NotImplemented` on non-Android hosts for a valid frame, like `FlacDecoder::new`,
+  `OpusDecoder::new`, `AmrDecoder::new` and `VorbisDecoder::new`; malformed/truncated input and trailing bytes
+  are `Corrupted` before the NDK boundary on every target. M7 QA item 4.1 used a 627-byte buffer with header
+  `FF FB B0 00`: that header has padding = 0 and declares 626 bytes (confirmed by QA's own
+  `assert_eq!(frame_length, 626)`), so the 627-byte buffer has one trailing byte and is correctly `Corrupted`.
+  A valid 627-byte frame sets the padding bit: `FF FB B2 00`; a 626-byte buffer with `FF FB B0 00` is also a
+  whole frame. Both valid vectors return `NotImplemented` on a host; the QA test vector needs that one-byte/
+  padding fix. A regression test now covers the QA vector and both corrected vectors.
+
+### Added
+- Host test
+  `audio_formats::tests::mp3_decoder_host_contract_is_not_implemented_for_a_whole_frame_and_corrupted_for_a_trailing_byte`
+  (93 -> **94 passed, 0 failed**): QA's 627-byte `FF FB B0 00` buffer is `Corrupted` (both `parse_mp3_frame` and
+  `Mp3Decoder::new`), 626-byte `FF FB B0 00` and 627-byte `FF FB B2 00` are whole frames -> `NotImplemented` on
+  host; checks `samples_per_frame()` / `total_samples_per_frame()` values (1152 / 2304 for stereo).
+- `mp3_frame_header_parses_mpeg1_layer3_128k_44100_stereo` now asserts `samples_per_frame()`,
+  `total_samples_per_frame()` and the deprecated `samples_per_channel()` alias.
+- README: MP3 decoding/limits sections document the accessor semantics and the host/whole-frame contract; test
+  count 94; status notes alpha.3 is a QA follow-up with no decoder behavior change.
+
+### Limits / not claimed
+- No device run for `0.5.0-alpha.3`: it changes only MP3 accessor APIs/docs/tests (a `#[deprecated]` alias plus
+  two const methods) and README/CHANGELOG; `Mp3Decoder` behavior and parsing are unchanged, so M8/M10 device
+  results stand. Moto was not touched.
+- The `samples_per_channel()` deprecation is a warning only; existing code keeps compiling. Removing it would be
+  a breaking change for later.
+- `0.5.0-alpha.3` was not published from this branch; the lead publishes in M9.
+
 ## [0.5.0-alpha.2] — 2026-12-21
 
 > Prepared as `0.5.0-alpha.2` (2026-12-21) after the M8 device run of `0.5.0-alpha.1` on a Moto G60s

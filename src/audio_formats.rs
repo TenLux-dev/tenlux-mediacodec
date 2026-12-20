@@ -539,7 +539,29 @@ pub struct Mp3FrameHeader {
 }
 
 impl Mp3FrameHeader {
-    /// Number of whole PCM frames (one sample per channel) this MPEG frame decodes to.
+    /// PCM samples **per channel** produced by one frame: the same value as the `samples_per_frame` field
+    /// (Layer I: 384; Layer II: 1152; Layer III: 1152 for MPEG-1, 576 for MPEG-2/2.5). This value is not divided
+    /// by the channel count: every channel is decoded with this many samples, so a stereo MPEG-1 Layer III frame
+    /// yields 1152 samples for the left channel and 1152 for the right (2304 individual samples in total, see
+    /// [`Self::total_samples_per_frame`]).
+    pub const fn samples_per_frame(&self) -> u16 {
+        self.samples_per_frame
+    }
+
+    /// Total number of individual PCM samples produced by one frame across all channels:
+    /// `samples_per_frame * channel_count` (2304 for MPEG-1 Layer III stereo, 1152 for mono).
+    pub const fn total_samples_per_frame(&self) -> u32 {
+        self.samples_per_frame as u32 * self.channel_count as u32
+    }
+
+    /// Deprecated alias of [`Self::samples_per_frame`]. It returns PCM samples per channel per frame (1152 for
+    /// MPEG-1 Layer III stereo), **not** `samples_per_frame / channel_count` (576 would be wrong: both channels
+    /// carry the full 1152 samples). Kept for backward compatibility with `0.5.0-alpha.2`; use
+    /// [`Self::samples_per_frame`], or [`Self::total_samples_per_frame`] for the count across all channels.
+    #[deprecated(
+        since = "0.5.0-alpha.3",
+        note = "use Mp3FrameHeader::samples_per_frame(); it returns PCM samples per channel per frame (not divided by channel_count); see total_samples_per_frame() for the total across channels"
+    )]
     pub const fn samples_per_channel(&self) -> u16 {
         self.samples_per_frame
     }
@@ -720,8 +742,13 @@ pub struct Mp3Decoder {
 }
 
 impl Mp3Decoder {
-    /// Parses the first whole MPEG audio frame (needed for `sample-rate`/`channel-count`) and creates/starts the
-    /// decoder. Returns `Corrupted` for a malformed/truncated frame and `NotImplemented` on non-Android hosts.
+    /// Parses and validates the first whole MPEG audio frame (needed for `sample-rate`/`channel-count`) and
+    /// creates/starts the decoder. Validation happens before the NDK boundary on every target, like the other
+    /// decoders: a malformed/truncated frame, or a buffer that is not exactly one whole frame (extra trailing
+    /// bytes, for example 627 bytes with header `FF FB B0 00`, which declares 626; a 627-byte frame needs the
+    /// padding bit set, `FF FB B2 00`), returns `Corrupted`. On non-Android hosts a valid whole frame then returns
+    /// `NotImplemented`, the same as `FlacDecoder::new`, `OpusDecoder::new`, `AmrDecoder::new` and
+    /// `VorbisDecoder::new`.
     pub fn new(first_frame: &[u8]) -> Result<Self> {
         let header = parse_mp3_frame(first_frame)?;
         let container_sample_spec = AudioSampleSpec::new(header.sample_rate, header.channel_count)?;
@@ -1307,7 +1334,13 @@ mod tests {
         assert_eq!(header.channel_count, 2);
         assert_eq!(header.frame_length, 417); // floor(144 * 128000 / 44100)
         assert_eq!(header.samples_per_frame, 1152);
-        assert_eq!(header.samples_per_channel(), 1152);
+        assert_eq!(header.samples_per_frame(), 1152);
+        assert_eq!(header.total_samples_per_frame(), 2304);
+        #[allow(deprecated)]
+        {
+            // Backward-compatible alias: the same 1152 per channel, not 1152 / 2.
+            assert_eq!(header.samples_per_channel(), 1152);
+        }
 
         let spec = mp3_media_format_description(&header);
         assert_eq!(spec.mime, MIME_MP3);
@@ -1329,6 +1362,57 @@ mod tests {
         assert_eq!(
             Mp3Decoder::new(&[0xFF, 0xFB]).err().map(|error| error.category()),
             Some(ErrorCategory::Corrupted)
+        );
+    }
+
+    #[test]
+    fn mp3_decoder_host_contract_is_not_implemented_for_a_whole_frame_and_corrupted_for_a_trailing_byte() {
+        // M7 QA used the MPEG-1 Layer III 192 kbit/s 44.1 kHz stereo header `FF FB B0 00` and a 627-byte buffer.
+        // That header has padding = 0 (padding is bit 1 of the third header byte, `0xB0`), so the frame length is
+        // floor(144 * 192000 / 44100) = 626; the 627-byte buffer has one trailing byte and is not a whole frame.
+        let unpadded_header = mp3_frame_header(&[0xFF, 0xFB, 0xB0, 0x00]).expect("MPEG-1 L3 192k/44.1k header");
+        assert_eq!(unpadded_header.version, MpegAudioVersion::Mpeg1);
+        assert_eq!(unpadded_header.layer, MpegAudioLayer::Layer3);
+        assert_eq!(unpadded_header.bitrate_kbps, 192);
+        assert_eq!(unpadded_header.sample_rate, 44_100);
+        assert_eq!(unpadded_header.channel_count, 2);
+        assert_eq!(unpadded_header.frame_length, 626);
+        assert_eq!(unpadded_header.samples_per_frame(), 1152);
+        assert_eq!(unpadded_header.total_samples_per_frame(), 2304);
+
+        let whole_unpadded = mp3_frame_with_header([0xFF, 0xFB, 0xB0, 0x00], 626);
+        assert_eq!(parse_mp3_frame(&whole_unpadded).expect("626-byte whole frame"), unpadded_header);
+        // A valid whole frame passes validation and fails only at the host NDK boundary -> NotImplemented.
+        assert_eq!(
+            Mp3Decoder::new(&whole_unpadded).err().map(|error| error.category()),
+            Some(ErrorCategory::NotImplemented)
+        );
+
+        // The QA buffer (627 bytes with the same padding=0 header) has one trailing byte: the whole-frame contract
+        // rejects it as Corrupted before the NDK boundary, on hosts and on Android alike.
+        let mut qa_buffer = whole_unpadded.clone();
+        qa_buffer.push(0x00);
+        assert_eq!(qa_buffer.len(), 627);
+        assert_eq!(
+            parse_mp3_frame(&qa_buffer).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+        let error = Mp3Decoder::new(&qa_buffer)
+            .err()
+            .expect("627-byte buffer with the padding=0 header must be rejected as a trailing byte");
+        assert_eq!(error.category(), ErrorCategory::Corrupted);
+        assert!(error.to_string().contains("after one MPEG audio frame"), "{error}");
+
+        // A real 627-byte frame sets the padding bit: `FF FB B2 00` declares 626 + 1 padding byte = 627.
+        let padded_header = mp3_frame_header(&[0xFF, 0xFB, 0xB2, 0x00]).expect("padded header");
+        assert_eq!(padded_header.frame_length, 627);
+        assert_eq!(padded_header.bitrate_kbps, 192);
+        assert_eq!(padded_header.sample_rate, 44_100);
+        let whole_padded = mp3_frame_with_header([0xFF, 0xFB, 0xB2, 0x00], 627);
+        assert_eq!(parse_mp3_frame(&whole_padded).expect("627-byte whole frame"), padded_header);
+        assert_eq!(
+            Mp3Decoder::new(&whole_padded).err().map(|error| error.category()),
+            Some(ErrorCategory::NotImplemented)
         );
     }
 

@@ -5,7 +5,7 @@
 
 [package]
 name = "tenlux-mediacodec"
-version = "0.5.0-alpha.2"
+version = "0.5.0-alpha.3"
 edition = "2024"
 rust-version = "1.88"
 license = "BSD-2-Clause"
