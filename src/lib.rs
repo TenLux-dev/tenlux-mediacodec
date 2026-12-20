@@ -17,6 +17,12 @@
 //! * [`audio_formats`] — FLAC (`audio/flac`, canonical 42-byte `fLaC` + STREAMINFO `csd-0`), MP3 (`audio/mpeg`,
 //!   CSD-less MPEG audio frames) and AMR-NB/AMR-WB (`audio/3gpp`, `audio/amr-wb`, CSD-less storage-format frames),
 //!   with host-testable parsers, `MediaFormat` descriptions, [`audio_formats::AudioCodec`] and high-level decoders;
+//! * [`vorbis`] — `audio/vorbis`: identification (`csd-0`) and setup (`csd-1`) header parsers, comment-header
+//!   parser (never CSD), `MediaFormat` description and [`vorbis::VorbisDecoder`] with a configurable AOSP C2
+//!   `numPageFrames` buffer trailer policy;
+//! * [`format_spec`] — the extensible low-level API: [`format_spec::AudioFormatSpec`] /
+//!   [`format_spec::VideoFormatSpec`] with arbitrary `csd-0..csd-N` buffers and extra `MediaFormat` fields, plus
+//!   [`format_spec::BufferSuffix`] / [`format_spec::FrameTransform`] trailers for audio and video payload buffers;
 //! * [`video_config`] — self-contained H.264/H.265 configuration-record, VP8/VP9 keyframe-header, H.263 picture
 //!   header, MPEG-4 Part 2 ESDS/VOL and AV1 `av1C` parsers that build the CSD buffers `MediaFormat` expects
 //!   (H.263 has no CSD; MPEG-4 `csd-0` is the ESDS `DecoderSpecificInfo`, not the whole `esds` box);
@@ -39,9 +45,11 @@ pub mod audio_pcm;
 pub mod bit_reader;
 pub mod error;
 pub mod ffi;
+pub mod format_spec;
 pub mod video_config;
 pub mod video_decoder;
 pub mod video_pixels;
+pub mod vorbis;
 
 pub use audio_decoder::{
     AacDecoder, AudioDecoder, OPUS_SAMPLE_RATE, OPUS_SEEK_PREROLL_NS, OpusChannelMapping, OpusDecoder, OpusHead,
@@ -50,7 +58,7 @@ pub use audio_decoder::{
 pub use audio_formats::{
     AmrDecoder, AmrFrameHeader, AmrMediaFormatSpec, AmrVariant, AudioCodec, FLAC_CSD_LENGTH,
     FLAC_METADATA_BLOCK_STREAMINFO, FLAC_STREAMINFO_LENGTH, FlacConfiguration, FlacDecoder, FlacMediaFormatSpec,
-    FlacStreamInfo, MIME_AMR_NB, MIME_AMR_WB, MIME_FLAC, MIME_MP3, Mp3Decoder,
+    FlacStreamInfo, MIME_AMR_NB, MIME_AMR_WB, MIME_FLAC, MIME_MP3, MIME_VORBIS, Mp3Decoder,
     Mp3FrameHeader, Mp3MediaFormatSpec, MpegAudioLayer, MpegAudioVersion, amr_frame_size,
     amr_media_format, amr_media_format_description, flac_frame_has_sync, flac_media_format,
     flac_media_format_description, mp3_frame_header, mp3_media_format, mp3_media_format_description,
@@ -61,6 +69,10 @@ pub use audio_pcm::{
 };
 pub use error::{ErrorCategory, MediaCodecError, Result};
 pub use ffi::{clear_decoder_availability_cache, decoder_is_available};
+pub use format_spec::{
+    AudioFormatSpec, BufferSuffix, FormatPlan, FormatRecorder, FormatSink, FormatValue, FrameTransform, VideoFormatSpec,
+    csd_key,
+};
 pub use video_config::{
     Av1CodecConfiguration, CodingIndependentCodePoints, ColorMetadata, H263PictureHeader, H263PictureType,
     H263SourceFormat, Mpeg4VolHeader, Size, VideoCodec, VideoConfig, av1_configuration_from_codec_configuration,
@@ -72,6 +84,13 @@ pub use video_config::{
 };
 pub use video_decoder::{DecodedVideoFrame, QueueOutcome, VideoDecoder};
 pub use video_pixels::{I420PlaneLayout, OutputColorFormat, OutputLayout, copy_output_to_i420};
+pub use vorbis::{
+    VORBIS_AOSP_TRAILER_LENGTH, VORBIS_IDENTIFICATION_HEADER_LENGTH, VORBIS_SETUP_HEADER_MIN_LENGTH,
+    VorbisBufferPolicy, VorbisCommentHeader, VorbisConfiguration, VorbisDecoder, VorbisIdentificationHeader,
+    VorbisMediaFormatSpec, VorbisSetupHeader, parse_vorbis_comment_header, parse_vorbis_headers,
+    parse_vorbis_identification_header, parse_vorbis_setup_header, vorbis_media_format,
+    vorbis_media_format_description,
+};
 
 pub const MIME_AVC: &str = video_config::MIME_AVC;
 pub const MIME_HEVC: &str = video_config::MIME_HEVC;

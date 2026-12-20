@@ -1,5 +1,121 @@
 # Changelog
 
+## [Unreleased]
+
+> Not published: the version stays `0.4.0-alpha.1` (`Cargo.toml` is unchanged). Host-tested only; no device run.
+
+### Added
+- **Vorbis (`audio/vorbis`)** — `AudioCodec::Vorbis` and `MIME_VORBIS`, availability through
+  `decoder_is_available("audio/vorbis")` (or `AudioCodec::Vorbis.is_available()`), and a new `vorbis` module
+  re-exported from the crate root:
+  - `parse_vorbis_identification_header` parses the 30-byte `0x01 "vorbis"` packet: `version == 0`,
+    `channel_count > 0`, `sample_rate > 0` (must fit `MediaFormat`'s signed 32-bit field), the three signed bitrate
+    fields (`bitrate_maximum`/`nominal`/`minimum`, `nominal_bitrate()` returns the positive nominal value),
+    blocksize nibbles (exponents 6..=13, i.e. 64..=8192 samples, with `blocksize_0 <= blocksize_1`; exposed as
+    actual `block_size_0`/`block_size_1`) and the framing bit. Bad magic/packet type, version != 0, zero
+    channels/rate, out-of-range blocksizes, framing bit 0 and every truncation below 30 bytes are `Corrupted`.
+    Trailing bytes after the 30-byte header are ignored; `csd_0()` returns exactly those 30 bytes.
+  - `parse_vorbis_setup_header` validates the `0x05 "vorbis"` packet type/magic and a non-empty body (minimum 8
+    bytes) and keeps the packet verbatim as `csd_1()`. **Full setup parsing is deliberately not implemented**:
+    codebooks, floors, residues, mappings, modes and the trailing setup framing bit are passed through opaquely
+    and validated by libvorbis in the platform decoder.
+  - `parse_vorbis_comment_header` parses `0x03 "vorbis"` vendor/comments (UTF-8, bounds-checked, framing bit) so a
+    demuxer can skip it; the comment header is never codec-specific data and is not included in the CSD.
+  - `VorbisConfiguration`/`parse_vorbis_headers`, `VorbisMediaFormatSpec`/`vorbis_media_format_description` and
+    `vorbis_media_format`: MIME `audio/vorbis`, `sample-rate`/`channel-count` from the identification header,
+    `csd-0` = identification header, `csd-1` = setup header, no `pcm-encoding`. AOSP `C2SoftVorbisDec` emits native
+    signed 16-bit PCM only (no float `pcm-encoding`), so the decoder never requests float and uses the shared
+    planar-f32 conversion.
+  - `VorbisDecoder` (`new`, `from_headers`, `from_headers_with_policy`, `from_configuration`, `queue`,
+    `queue_with_suffix`, `queue_with_transform`, `signal_end_of_stream`, `drain`, `flush`, `release`,
+    `reconfigure`, `policy`, `set_policy`, `configuration`, `identification_header`, `setup_header`,
+    `output_sample_spec`, ...) reuses the shared synchronous audio engine with two CSD buffers and PCM16 only.
+    Each `queue` takes one raw Vorbis audio packet (no Ogg page framing; Ogg pages, header packets, empty input
+    are rejected) and appends the configured trailer.
+  - `VorbisBufferPolicy` — `AospNumPageFramesMinusOne` (default), `None`, `Value(i32)`. AOSP's `C2SoftVorbisDec`
+    reads the last 4 bytes of every audio input buffer as a native-endian `int32_t numPageFrames` (`-1` = do not
+    limit); the default appends `0xFFFFFFFF` on little-endian ABIs. `None` queues raw packets for vendor decoders,
+    `Value(n)` appends `n.to_ne_bytes()`. Pure helpers `trailer_frame_count()`, `suffix()`, `suffix_bytes()`,
+    `transform()`, `apply(payload)`, `transformed_len(len)`; `From<VorbisBufferPolicy> for FrameTransform`.
+    `set_policy` switches it, and `queue_with_suffix`/`queue_with_transform` supply a per-call custom trailer.
+    Constants `VORBIS_IDENTIFICATION_HEADER_LENGTH = 30`, `VORBIS_SETUP_HEADER_MIN_LENGTH = 8`,
+    `VORBIS_AOSP_TRAILER_LENGTH = 4`, `VORBIS_IDENTIFICATION/COMMENT/SETUP_PACKET_TYPE`.
+- **Extensible low-level API (`format_spec` module, re-exported)** — caller-supplied data the crate cannot infer:
+  - `AudioFormatSpec` (`mime: String`, `sample_rate`, `channel_count`, `pcm_encoding: Option<i32>`,
+    `csd: Vec<Vec<u8>>` with **no upper bound** — 0..N buffers of arbitrary length/content, `extra:
+    Vec<(String, FormatValue)>`) and `VideoFormatSpec` (`mime`, `width`, `height`, `csd`, `extra`). Builder methods
+    `new`, `with_csd`, `with_pcm_encoding`, `with_extra`.
+  - `FormatValue` (`Int32`/`Int64`/`String`/`Bytes`), pure `FormatPlan` (`mime`, ordered `fields`, `get(key)`,
+    `csd(index)`, `write_to(&mut sink)`), `FormatSink` (implemented for the real NDK `Format` and for the host
+    `FormatRecorder`), `FormatRecorder` (in-memory sink for host tests/previews), `csd_key(index)`.
+    `AudioFormatSpec::plan()`/`VideoFormatSpec::plan()` return the exact `MediaFormat` fields (`sample-rate`,
+    `channel-count`, optional `pcm-encoding`, `width`, `height`, `csd-0`..`csd-N`, then extra fields);
+    `write_to`, `apply_to_format(&mut Format)` and `to_media_format() -> Format` apply them through the same code
+    path. On a host `to_media_format()` fails only at the NDK boundary with `NotImplemented`; the pure plan and
+    recorder work everywhere. Validation: non-empty MIME, positive audio rate/channels, non-negative video
+    dimensions, extra keys non-empty/no NUL/no duplicates and not colliding with spec-owned fields (`mime`,
+    `sample-rate`, `channel-count`, `pcm-encoding`, `width`, `height`, `csd-*`) -> `Invalid`.
+  - Conversions from the existing descriptions: `AudioFormatSpec::from(&OpusMediaFormatSpec)`,
+    `from(&FlacMediaFormatSpec)`, `from(&Mp3MediaFormatSpec)`, `from(&AmrMediaFormatSpec)`,
+    `from(&VorbisMediaFormatSpec)` (and owned variants), and `VideoFormatSpec::try_from(&VideoConfig)`.
+  - `BufferSuffix` (arbitrary trailer bytes, `none`, `new`, `as_bytes`, `append_to(payload)`, `appended_len`)
+    and `FrameTransform` (`none` = identity, `with_suffix`, `apply(payload)`, `apply_checked(payload)`,
+    `transformed_len`, `From<BufferSuffix>`). The decoders apply a transform to payload buffers only — never to
+    CSD, `BUFFER_FLAG_CODEC_CONFIG` resubmission or the empty EOS buffer.
+  - Per-call APIs: `queue_with_suffix(data, pts_us, suffix)` and `queue_with_transform(..., &FrameTransform)` on
+    `AacDecoder` and `OpusDecoder`; `queue_with_suffix` on `FlacDecoder`, `Mp3Decoder`, `AmrDecoder` and
+    `VorbisDecoder`; `set_frame_transform`/`frame_transform` on all of them; `VideoDecoder::queue_frame_with_suffix`,
+    `queue_frame_with_transform` and `set_frame_transform`/`frame_transform`. An explicit suffix **replaces** the
+    configured transform for that call (`&[]` queues raw); for H.264/H.265 each submitted NAL unit payload gets the
+    suffix. Existing `queue`, `queue_frame`, `queue_frame_with_outcome` and every existing public signature are
+    unchanged (identity transform by default).
+- **`ffi::Format::set_csd`/`csd`** now accept any `csd-{index}` (`csd-0`..`csd-N`) instead of only indices 0..=2,
+  so more than three CSD buffers can actually reach the NDK format (host stub unchanged, still `NotImplemented`).
+- **Host tests** — 14 new tests (73 -> **87 passed, 0 failed**): `format_spec` (5): arbitrary CSD counts/lengths
+  (including empty CSD, 6 buffers of lengths 0..256, `csd-6` absent), audio/video plan + `FormatRecorder` exact
+  fields/extra values, validation rejections, existing spec conversions, suffix transforms (arbitrary suffix
+  length, empty/identity, overflow/limit helpers, payload untouched, suffix never in CSD). `vorbis` (9):
+  identification fields/canonical 30-byte `csd-0`, boundaries (64/8192, 8..192 kHz, channels), rejection of every
+  truncation/bad type/magic/version/framing/channels/rate/blocksizes, setup magic/minimum length/opaque body,
+  comment parsing/errors/never CSD, `csd-0`/`csd-1` + `VorbisMediaFormatSpec` + generic spec override
+  (3 custom CSD buffers), buffer policy bytes for AOSP default/`None`/`Value` (positive, zero, negative, min/max,
+  native order), decoder validation before the host NDK boundary, `AudioCodec::Vorbis` MIME round-trip and host
+  availability (false, negative probes not cached). The pre-existing `AudioCodec::ALL` test was extended for the
+  seventh codec; all 73 prior tests remain green.
+- **Docs** — README has Vorbis rows/sections and a new **Extending / custom data** section (format specs, pure
+  plans/recorder, raw `ffi` path, suffixes, Vorbis policy, responsibility boundaries); test count updated to 87.
+  `Cargo.toml` description mentions Vorbis; the version is **not** bumped.
+
+### Changed
+- `AudioCodec` gained `Vorbis` (`ALL` is now 7 entries; `mime()` -> `audio/vorbis`; `from_mime("audio/vorbis")`
+  -> `Some(AudioCodec::Vorbis)`). Existing MIME mappings are unchanged.
+- Shared audio engine (`AacDecoder`): new `pub(crate)` PCM16-only constructor with codec-specific buffers
+  (`new_with_codec_specific_data_buffers_pcm16`) used by Vorbis; new stored/default-identity `FrameTransform`,
+  applied in `queue`.
+
+### Limits / not claimed
+- **No physical-device testing.** Only host tests, `cargo clippy --all-targets -- -D warnings`, `cargo check
+  --all-targets` and `cargo check --lib --target aarch64-linux-android`. Moto was not touched; `dumpsys` codec
+  availability is not a decode test.
+- **Vorbis** — containers are out of scope: Ogg demuxing (page headers, lacing, CRC, granule positions),
+  Matroska `XiphExtradata` and MP4 `esds` unpacking are the caller's job; input must already be raw packets.
+  Setup header validation is minimal only (type/magic/non-empty body): the codebook/floor/residue/mapping/mode
+  syntax and setup framing bit are not parsed here, so a corrupt setup payload is accepted by the parser and
+  rejected later by the platform decoder. Identification fields are syntax-checked; platform limits on rate,
+  channels, bitrate or profile are not enforced. The comment header is never sent as CSD. Output is PCM16 only
+  (AOSP C2 Vorbis has no float `pcm-encoding`). The default 4-byte `numPageFrames = -1` trailer is the AOSP
+  `C2SoftVorbisDec` contract, not a documented MediaCodec CSD-table requirement; vendor decoders may want raw
+  packets (`VorbisBufferPolicy::None`) or a different value (`Value(i32)`) or custom suffix, and non-negative
+  `numPageFrames` values require Ogg page-framing knowledge that this crate does not have. No gapless/timing
+  handling; no device test.
+- **Extensible API** — descriptions are written verbatim: no vendor-specific validation, no demuxing, no guessing
+  of vendor semantics; the caller is responsible for valid payload/CSD ordering and values. Extra fields are
+  limited to `MediaFormat` `Int32`/`Int64`/`String`/`Bytes` values (no floats/arrays); CSD count is not capped by
+  the crate/NDK wrapper, but a particular decoder may still reject unexpected buffers. Suffix transforms are a
+  single appended trailer only (no prefix/rewrite), applied per submitted payload buffer (per NAL for H.264/H.265);
+  they are never applied to CSD, codec-config resubmission or EOS. No device test of any vendor path.
+- Existing 0.4.0-alpha.1 limits for AAC/Opus/FLAC/MP3/AMR-NB/AMR-WB and H.264/H.265/VP8/VP9/AV1/H.263/MPEG-4 are unchanged.
+
 ## [0.4.0-alpha.1] — 2026-12-21
 
 ### Added

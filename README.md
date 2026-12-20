@@ -2,7 +2,7 @@
 
 Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec decoding** over the NDK ByteBuffer API.
 
-> **Status: alpha.** The pure Rust core is covered by host tests (73) and the Android target compiles, but this
+> **Status: alpha.** The pure Rust core is covered by host tests (87) and the Android target compiles, but this
 > release has not yet been validated on a physical device. Pin an exact version and expect API changes.
 
 > AV1 (`video/av01`, `av1C` CSD), Opus (`audio/opus`, `csd-0` = full `OpusHead`, `csd-1` = codec delay/pre-skip
@@ -22,6 +22,16 @@ Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec d
 > VOL) have parsers and `VideoDecoder` paths too. Neither has been tested on a device yet. On the Moto G60s,
 > `video/mp4v-es` is served only by vendor `c2.mtk.mpeg4.decoder` (AOSP `c2.android.mpeg4.decoder` is disabled), so
 > the MPEG-4 path there depends on that vendor decoder.
+>
+> Vorbis (`audio/vorbis`, `csd-0` = 30-byte identification header, `csd-1` = setup header, comment header never
+> sent) has parsers, a `MediaFormat` description and `VorbisDecoder` with a configurable AOSP C2 `numPageFrames`
+> buffer trailer (`VorbisBufferPolicy`, default `-1`, or `None`/`Value(i32)`/custom suffix). It has not been
+> tested on a device; AOSP's trailer is an undocumented C2 contract and vendor decoders may differ.
+>
+> For data the crate cannot infer, the public extensible API (`AudioFormatSpec`, `VideoFormatSpec`, `BufferSuffix`,
+> `FrameTransform`) lets a caller supply its own MIME, dimensions, PCM encoding, zero-to-N CSD buffers, extra
+> `MediaFormat` fields and a per-buffer trailer for any audio or video decoder. See
+> [Extending / custom data](#extending--custom-data).
 
 The crate is self-contained: it does not depend on Ladybird, `libmedia_rust`, `libgfx_rust`, `ak`, or any other media
 engine. On Android its only external dependency is [`ndk-sys`](https://crates.io/crates/ndk-sys) with the `media`
@@ -92,10 +102,28 @@ feature. On other targets the same public API compiles, codec constructors retur
   frame and exposes the ToC fields. The `#!AMR\n` / `#!AMR-WB\n` file magic and 3GP/ISOBMFF length framing must
   be stripped by the demuxer and are rejected. Each frame is 20 ms: 160 PCM samples for NB, 320 for WB. AMR is
   decoded as 16-bit PCM only (float is never requested).
-- **Audio codec helpers** — `AudioCodec` enumerates AAC, Opus, FLAC, MP3, AMR-NB and AMR-WB with `mime()`,
+- **Vorbis decoding** — `VorbisDecoder` drives `audio/vorbis` with `csd-0` = the raw 30-byte identification header
+  (`0x01 "vorbis"`) and `csd-1` = the raw setup header (`0x05 "vorbis"`); the comment header (`0x03 "vorbis"`) is
+  parsed only so a demuxer can skip it and is never CSD. `parse_vorbis_identification_header` validates version 0,
+  channels > 0, sample rate > 0, the three bitrate fields, blocksize exponent nibbles 6..=13 with
+  blocksize_0 <= blocksize_1 and the framing bit. `parse_vorbis_setup_header` checks only the packet type, the
+  `"vorbis"` magic and a non-empty body — the setup bitstream (codebooks/floors/residues/mappings/modes and its
+  trailing framing bit) is passed through opaquely and validated by libvorbis inside the platform decoder.
+  `VorbisMediaFormatSpec`/`vorbis_media_format` set `sample-rate`, `channel-count`, `csd-0`, `csd-1` and no
+  `pcm-encoding`: AOSP `C2SoftVorbisDec` emits native signed 16-bit PCM only, so float is never requested and the
+  shared pipeline converts to planar f32. Each `queue` takes one raw Vorbis audio packet (the Ogg packet payload, no
+  Ogg page framing) and appends the `VorbisBufferPolicy` trailer: the default `AospNumPageFramesMinusOne` appends a
+  native-endian `int32_t -1`, which AOSP C2 reads from the last four bytes of every audio buffer; `None` disables
+  it and `Value(i32)`, `queue_with_suffix` or `queue_with_transform` supply custom bytes. `set_policy` changes it at
+  any time; `reconfigure`, `flush`, `drain` and `release` follow the shared engine. No device test.
+- **Audio codec helpers** — `AudioCodec` enumerates AAC, Opus, FLAC, MP3, AMR-NB, AMR-WB and Vorbis with `mime()`,
   `from_mime()` and `is_available()` (a thin wrapper over `decoder_is_available`). `FlacMediaFormatSpec`,
-  `Mp3MediaFormatSpec` and `AmrMediaFormatSpec` expose the exact NDK-independent `MediaFormat` values
-  (MIME, sample rate, channel count, `csd-0`/`pcm-encoding` where applicable) for host tests.
+  `Mp3MediaFormatSpec`, `AmrMediaFormatSpec` and `VorbisMediaFormatSpec` expose the exact NDK-independent
+  `MediaFormat` values (MIME, sample rate, channel count, CSD/`pcm-encoding` where applicable) for host tests.
+- **Extensible format data** — `AudioFormatSpec`/`VideoFormatSpec` carry a caller-supplied MIME, dimensions/PCM
+  encoding, `csd: Vec<Vec<u8>>` (any count, 0..N, arbitrary length/content) and extra typed `MediaFormat` fields;
+  `BufferSuffix`/`FrameTransform` and the `*_with_suffix` methods append an arbitrary trailer to queued audio or
+  video payload buffers. See [Extending / custom data](#extending--custom-data).
 - **PCM output** — converts interleaved 16-bit or float PCM to owned planar `f32` blocks with presentation
   timestamps. Partial sample frames are preserved across buffers. The buffer is a front-consumed `VecDeque<u8>`,
   not a `Vec` shifted with `Vec::drain(..offset)` in the hot path.
@@ -143,26 +171,104 @@ the effective list: `c2.android.mpeg4.decoder` exists in the XML but is `enabled
 | MP3 | `audio/mpeg` | `Mp3Decoder` | none | exactly one whole MPEG audio frame including its header (no ID3/APE tags) | PCM16 only (float never requested); planar f32 |
 | AMR-NB | `audio/3gpp` | `AmrDecoder::new(AmrVariant::Narrowband)` | none | one storage-format frame: 1-byte ToC + speech bits (no `#!AMR`, no 3GP framing) | 8000 Hz mono, 160 samples per frame; PCM16 only; planar f32 |
 | AMR-WB | `audio/amr-wb` | `AmrDecoder::new(AmrVariant::Wideband)` | none | one storage-format frame: 1-byte ToC + speech bits (no `#!AMR-WB`, no 3GP framing) | 16000 Hz mono, 320 samples per frame; PCM16 only; planar f32 |
+| Vorbis | `audio/vorbis` | `VorbisDecoder::new(id_header, setup_header)` / `from_headers_with_policy` | `csd-0` = 30-byte identification header; `csd-1` = setup header; comment header never sent | one raw Vorbis audio packet (no Ogg page framing); default `VorbisBufferPolicy::AospNumPageFramesMinusOne` appends native-endian `int32_t -1` | identification sample rate/channels; PCM16 only (float never requested); planar f32 |
 
-`Vorbis` (`audio/vorbis`) is **not** implemented here. AOSP and the Moto G60s codec list do advertise
-`c2.android.vorbis.decoder`, but AOSP's Codec2 Vorbis decoder expects an extra 4-byte `numPageFrames` trailer in
-every audio buffer that is not part of the documented MediaCodec contract; until that is designed and
-device-tested it is out of scope. Availability for every row is `decoder_is_available(mime)` (or
-`AudioCodec::is_available()`); only positive probe results are cached. The M0 inventory (`dumpsys media.player`
-on Moto G60s, SDK 31) found AOSP `c2.android.*` decoders advertised for all six MIME types above; MP3 is also
-advertised by vendor `OMX.MTK.AUDIO.DECODER.MP3` with a better rank (6 vs 8), so on that device the platform may
-pick the vendor MP3 decoder. Being advertised in `dumpsys` is not a decode test.
+`Vorbis` (`audio/vorbis`) is implemented with the AOSP C2 trailer made configurable: the default
+`VorbisBufferPolicy::AospNumPageFramesMinusOne` appends native-endian `int32_t -1` to every queued audio packet
+because AOSP `C2SoftVorbisDec` reads the last four input bytes as `numPageFrames` (`-1` = do not limit);
+`VorbisBufferPolicy::None`, `Value(i32)`, `queue_with_suffix` and `FrameTransform` cover vendor decoders that expect
+raw packets or a different trailer. This trailer is an AOSP implementation detail, not part of the documented
+MediaCodec CSD table, and has not been verified on a device. Availability for every row is
+`decoder_is_available(mime)` (or `AudioCodec::is_available()`); only positive probe results are cached. The M0
+inventory (`dumpsys media.player` on Moto G60s, SDK 31) found AOSP `c2.android.*` decoders advertised for all seven
+MIME types above (including `c2.android.vorbis.decoder`); MP3 is also advertised by vendor
+`OMX.MTK.AUDIO.DECODER.MP3` with a better rank (6 vs 8), so on that device the platform may pick the vendor MP3
+decoder. Being advertised in `dumpsys` is not a decode test.
+
+## Extending / custom data
+
+The built-in specs cover the AOSP formats, but a vendor decoder may need fields the crate cannot infer, an unusual
+number of CSD buffers, or a trailer on every input buffer. Two public low-level layers cover those cases without
+touching the codec wrappers.
+
+**Format descriptions.** `AudioFormatSpec` and `VideoFormatSpec` are plain descriptions with `mime`, audio
+`sample_rate`/`channel_count`/`pcm_encoding` or video `width`/`height`, `csd: Vec<Vec<u8>>` (zero to any number of
+buffers, written as `csd-0`, `csd-1`, ...) and `extra: Vec<(String, FormatValue)>` for additional `MediaFormat` keys
+(`FormatValue::Int32`, `Int64`, `String`, `Bytes`). `plan()` is pure and host-testable: it returns the exact
+`(key, value)` list (`FormatPlan`, with `plan.get(key)`, `plan.csd(n)`, `plan.fields`). `write_to(&mut sink)` runs
+that same plan through a `FormatSink`: `FormatRecorder` on a host (for tests and previews) or the real NDK `Format`
+on Android. `to_media_format()` creates the NDK `MediaFormat` directly. Existing descriptions convert in:
+`AudioFormatSpec::from(&OpusMediaFormatSpec)`, `from(&FlacMediaFormatSpec)`, `from(&Mp3MediaFormatSpec)`,
+`from(&AmrMediaFormatSpec)`, `from(&VorbisMediaFormatSpec)` and `VideoFormatSpec::try_from(&VideoConfig)`.
+
+```rust
+use tenlux_mediacodec::{AudioFormatSpec, ENCODING_PCM_FLOAT, FormatValue, VideoFormatSpec};
+
+// A vendor audio decoder with its own MIME, two arbitrary CSD blobs and extra keys.
+let audio = AudioFormatSpec::new("audio/x-vendor-codec", 48_000, 2)
+    .with_csd(vendor_id_header)       // csd-0
+    .with_csd(vendor_setup_blob)      // csd-1; add as many as needed (or none)
+    .with_pcm_encoding(ENCODING_PCM_FLOAT)
+    .with_extra("bitrate", FormatValue::Int32(128_000));
+let plan = audio.plan()?;              // pure; works on any host
+let format = audio.to_media_format()?; // Android: real AMediaFormat (host: NotImplemented)
+
+// Override video dimensions / CSD for a vendor decoder.
+let video = VideoFormatSpec::new("video/x-vendor-h264", 1920, 1080)
+    .with_csd(annex_b_sps_pps)
+    .with_csd(extra_vendor_blob);
+```
+
+The raw escape hatch is the public `ffi` module: a `Format` from `to_media_format()` can be passed to
+`ffi::Codec::create_decoder(&audio.mime)` -> `configure(&format)` -> `start()`, and the caller drives
+`dequeue_input_buffer`/`queue_data` and `dequeue_output_buffer` itself. That path also works for formats this crate
+has no parser for at all. On a host, `FormatSink` + `FormatRecorder` is the testable equivalent of writing the same
+fields into the NDK format.
+
+**Payload suffixes (trailers).** `BufferSuffix` holds arbitrary bytes; `FrameTransform::with_suffix(suffix)` returns a
+policy that appends them to every queued payload buffer. `FrameTransform::none()` (the default) adds nothing and
+existing behaviour is unchanged. `apply` and `apply_checked` are the pure helpers (the checked form rejects buffers
+beyond the `i32` MediaCodec limit and allocation failures). Per-call methods accept an explicit trailer or
+transform, replacing the configured one for that call: `queue_with_suffix(payload, pts_us, suffix)` on `AacDecoder`,
+`OpusDecoder`, `FlacDecoder`, `Mp3Decoder`, `AmrDecoder` and `VorbisDecoder`; `queue_frame_with_suffix(data,
+pts_us, keyframe, suffix)` on `VideoDecoder`. `set_frame_transform(...)` stores a transform for all subsequent
+payloads. Suffixes are appended only to payload buffers: never to CSD / codec-config submission or the empty EOS
+buffer. For H.264/H.265, where one access unit is split into NAL units, each submitted NAL payload gets the suffix.
+
+```rust
+use tenlux_mediacodec::{BufferSuffix, FrameTransform, VorbisBufferPolicy, VorbisDecoder};
+
+// Per-call custom trailer (replaces the configured transform for this call):
+decoder.queue_with_suffix(packet, pts_us, &[0x00, 0x00, 0x00, 0x01])?;
+// Persistent custom transform (audio or video):
+decoder.set_frame_transform(FrameTransform::with_suffix(BufferSuffix::new(vec![0xAA, 0xBB])));
+video.set_frame_transform(FrameTransform::from(BufferSuffix::new(vec![0x00])));
+video.queue_frame_with_suffix(access_unit, pts_us, keyframe, &[0x00])?;
+
+// Vorbis: the AOSP C2 numPageFrames policy is a built-in transform.
+let mut vorbis = VorbisDecoder::from_headers_with_policy(&id_header, &setup_header, VorbisBufferPolicy::None)?;
+vorbis.set_policy(VorbisBufferPolicy::Value(1));
+```
+
+**Boundaries.** The crate writes the given fields and trailers verbatim. It does not know whether a particular
+vendor decoder wants them, does not parse vendor CSD layouts and does not demux containers. Building a valid vendor
+payload (buffer ordering, `numPageFrames` values, vendor field endianness) is the caller's responsibility; the crate
+guarantees only that the supplied bytes arrive unchanged with the configured suffix last, and that the CSD count is
+not capped at three. Extra keys that collide with fields the spec already sets (`mime`, dimensions,
+`pcm-encoding`, `csd-*`) or are duplicated/empty/contain NUL are rejected with `Invalid`, as are non-positive audio
+rates/channels and negative video dimensions.
 
 ## What it does not do
 
 - No encoders, no Surface/`ImageReader`/zero-copy rendering, no async callback mode.
 - No DRM, `MediaDrm`, CryptoInfo or secure buffers.
-- No Vorbis (`audio/vorbis`). AAC input is a raw access unit plus an AudioSpecificConfig (ADTS framing is not
-  parsed here). Opus input is raw Opus packets plus the raw `OpusHead` packet: Ogg/WebM demuxing is not part of
-  this crate, ISOBMFF `dOps` (a different layout) must be converted to `OpusHead` by the caller, and mapping
-  families above 1 are rejected with `NotImplemented`. The codec delay is signalled through `csd-1` as the
-  Android table requires; decoders that ignore `csd-1` (or use a different pre-skip convention) are not
-  compensated by this crate.
+- AAC input is a raw access unit plus an AudioSpecificConfig (ADTS framing is not parsed here). Opus input is raw
+  Opus packets plus the raw `OpusHead` packet: Ogg/WebM demuxing is not part of this crate, ISOBMFF `dOps` (a
+  different layout) must be converted to `OpusHead` by the caller, and mapping families above 1 are rejected with
+  `NotImplemented`. The codec delay is signalled through `csd-1` as the Android table requires; decoders that
+  ignore `csd-1` (or use a different pre-skip convention) are not compensated by this crate. Vorbis input is the
+  raw identification/setup/comment packets and raw audio packets: Ogg page demuxing, lacing, CRC and granule
+  positions, as well as Matroska `XiphExtradata` or MP4 `esds` unpacking, belong to the caller.
 - No container demuxers or tag parsers: MP3 input must already be clean, whole MPEG audio frames (ID3v1/v2, APE
   tags, junk before the sync word and container framing are not stripped; ID3v2 input returns `NotImplemented`,
   other non-frame input `Corrupted`). FLAC input is the `fLaC` metadata stream or a bare STREAMINFO for
@@ -211,12 +317,23 @@ pick the vendor MP3 decoder. Being advertised in `dumpsys` is not a decode test.
   WB 10..=13) return `Corrupted`, as do truncated frames, trailing bytes after a frame and the file magic. On
   AOSP, SID/speech-lost/no-data frames produce silence, and WB output has its two least-significant bits
   cleared (14-bit output); neither was verified on a device. 160/320 samples per 20 ms frame, mono.
+- Vorbis limits: raw packets only (no Ogg page/lacing/CRC/granule handling, no Matroska `XiphExtradata` or MP4
+  `esds` unpacking). Setup-header validation is minimal (packet type, `"vorbis"` magic, non-empty body only): a
+  corrupt setup payload passes the parser and fails later when the platform decoder parses `csd-1` at configure or
+  first-buffer time. Identification-header fields are syntax-checked only; the platform decoder's own rate, channel,
+  bitrate and profile limits still apply. Output is PCM16 only (float is never requested; a vendor decoder that
+  wants float must be driven through `AudioFormatSpec`/the `ffi` raw path). The default `csd-0` is the canonical
+  first 30 bytes of the identification packet (trailing bytes are dropped); the comment header is never placed in
+  CSD. The default buffer trailer is the AOSP C2 `numPageFrames = -1` contract, which is not part of the documented
+  MediaCodec CSD table; vendor decoders may expect raw packets (`VorbisBufferPolicy::None`) or another trailer
+  (`Value(i32)`, `queue_with_suffix`, `FrameTransform`). Non-negative `numPageFrames` values need knowledge of Ogg
+  page framing, which this crate does not parse. No gapless/comment/granule timing handling. Not device-tested.
 - Not tested on a device in this change (host tests and the aarch64 Android compile check only). Vendor decoder
   quirks beyond those inherited from Ladybird's reviewed implementation may still surface; in particular the
   VP8/AV1/H.263 lazy paths, the MPEG-4 Part 2 CSD/VOL/ESDS path, Opus `OpusHead`/three-buffer CSD/decode loop, and
-  the new FLAC/MP3/AMR decoders have no physical-device validation yet. H.263/MPEG-4/FLAC/MP3/AMR availability on
-  the Moto G60s is known only from the `dumpsys` inventory, not from actual decoding; MPEG-4 Part 2 there is
-  vendor MTK-only.
+  the new FLAC/MP3/AMR/Vorbis decoders, the extensible format specs and the buffer-suffix path have no
+  physical-device validation yet. H.263/MPEG-4/FLAC/MP3/AMR/Vorbis availability on the Moto G60s is known only from
+  the `dumpsys` inventory, not from actual decoding; MPEG-4 Part 2 there is vendor MTK-only.
 
 ## Supported platform
 
@@ -231,7 +348,7 @@ pick the vendor MP3 decoder. Being advertised in `dumpsys` is not a decode test.
 From this directory:
 
 ```sh
-# Host: 73 tests (57 from 0.3.0-alpha.1 + 16 H.263/MPEG-4/ESDS/VOL tests), clippy clean.
+# Host: 87 tests (73 from 0.4.0-alpha.1 + 14 Vorbis/extensible-API tests), clippy clean.
 cargo check --all-targets
 cargo test --lib
 cargo clippy --lib -- -D warnings

@@ -17,6 +17,7 @@ use crate::error::{ErrorCategory, MediaCodecError, Result};
 use crate::ffi::{
     BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, BUFFER_FLAG_KEY_FRAME, Codec, Format, OutputEvent,
 };
+use crate::format_spec::{BufferSuffix, FrameTransform};
 use crate::video_config::{
     Size, VideoCodec, VideoConfig, frame_nal_units, h263_configuration_from_picture_header,
     nal_unit_is_parameter_set, parse_h264_configuration, parse_h265_configuration, parse_video_configuration,
@@ -90,6 +91,9 @@ pub struct VideoDecoder {
     codec_kind: VideoCodec,
     config: Option<VideoConfig>,
     output_layout: Option<OutputLayout>,
+    /// Trailer policy applied to every queued payload buffer (identity by default). CSD and the empty EOS buffer are
+    /// never transformed.
+    frame_transform: FrameTransform,
     submitted_frames: VecDeque<i64>,
     pending_frames: VecDeque<DecodedVideoFrame>,
     resubmit_csd: bool,
@@ -111,6 +115,7 @@ impl VideoDecoder {
                 codec_kind: codec,
                 config: None,
                 output_layout: None,
+                frame_transform: FrameTransform::none(),
                 submitted_frames: VecDeque::new(),
                 pending_frames: VecDeque::new(),
                 resubmit_csd: true,
@@ -126,6 +131,7 @@ impl VideoDecoder {
             codec_kind: codec,
             config: Some(config),
             output_layout: None,
+            frame_transform: FrameTransform::none(),
             submitted_frames: VecDeque::new(),
             pending_frames: VecDeque::new(),
             resubmit_csd: true,
@@ -154,6 +160,18 @@ impl VideoDecoder {
         codec.configure(&format)?;
         codec.start()?;
         Ok(codec)
+    }
+
+    /// The transform appended to every queued payload buffer (identity by default).
+    pub fn frame_transform(&self) -> &FrameTransform {
+        &self.frame_transform
+    }
+
+    /// Sets the transform applied to every subsequent queued payload buffer. It is not applied to codec-specific
+    /// data, codec-config resubmissions or the empty end-of-stream buffer. For H.264/H.265 access units split into
+    /// NAL units the suffix is appended to every submitted NAL unit buffer.
+    pub fn set_frame_transform(&mut self, transform: FrameTransform) {
+        self.frame_transform = transform;
     }
 
     fn reset_stream_state(&mut self) {
@@ -261,6 +279,44 @@ impl VideoDecoder {
 
     /// Same as [`Self::queue_frame`], but tells the caller whether the active codec configuration was replaced.
     pub fn queue_frame_with_outcome(&mut self, data: &[u8], pts_us: i64, keyframe: bool) -> Result<QueueOutcome> {
+        let transform = self.frame_transform.clone();
+        self.queue_frame_with_outcome_and_transform(data, pts_us, keyframe, &transform)
+    }
+
+    /// Same as [`Self::queue_frame`], but appends an explicit trailer to every payload buffer submitted for this
+    /// access unit. The explicit suffix replaces (not adds to) the configured frame transform for this call.
+    /// `&[]` queues the payload raw. Codec-specific data is never transformed.
+    pub fn queue_frame_with_suffix(
+        &mut self,
+        data: &[u8],
+        pts_us: i64,
+        keyframe: bool,
+        suffix: &[u8],
+    ) -> Result<()> {
+        let transform = FrameTransform::with_suffix(BufferSuffix::new(suffix.to_vec()));
+        self.queue_frame_with_outcome_and_transform(data, pts_us, keyframe, &transform)
+            .map(|_| ())
+    }
+
+    /// Same as [`Self::queue_frame_with_outcome`], but submits this access unit through an explicit
+    /// [`FrameTransform`] instead of the configured one.
+    pub fn queue_frame_with_transform(
+        &mut self,
+        data: &[u8],
+        pts_us: i64,
+        keyframe: bool,
+        transform: &FrameTransform,
+    ) -> Result<QueueOutcome> {
+        self.queue_frame_with_outcome_and_transform(data, pts_us, keyframe, transform)
+    }
+
+    fn queue_frame_with_outcome_and_transform(
+        &mut self,
+        data: &[u8],
+        pts_us: i64,
+        keyframe: bool,
+        transform: &FrameTransform,
+    ) -> Result<QueueOutcome> {
         if self.eos_pending || self.eos_queued || self.eos_received {
             return Err(MediaCodecError::with_description(
                 ErrorCategory::EndOfStream,
@@ -323,12 +379,22 @@ impl VideoDecoder {
                 } else {
                     0
                 };
-                self.queue_input_buffer(nal_unit, presentation_time_us, flags)?;
+                if transform.is_identity() {
+                    self.queue_input_buffer(nal_unit, presentation_time_us, flags)?;
+                } else {
+                    let transformed = transform.apply_checked(nal_unit)?;
+                    self.queue_input_buffer(&transformed, presentation_time_us, flags)?;
+                }
             }
         } else {
             // VP8, VP9, AV1, H.263 and MPEG-4 Part 2 are byte streams without NAL units: queue the access unit whole.
             let flags = if keyframe { BUFFER_FLAG_KEY_FRAME } else { 0 };
-            self.queue_input_buffer(data, presentation_time_us, flags)?;
+            if transform.is_identity() {
+                self.queue_input_buffer(data, presentation_time_us, flags)?;
+            } else {
+                let transformed = transform.apply_checked(data)?;
+                self.queue_input_buffer(&transformed, presentation_time_us, flags)?;
+            }
         }
         self.submitted_frames.push_back(pts_us);
         Ok(outcome)

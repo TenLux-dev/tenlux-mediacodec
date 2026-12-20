@@ -184,24 +184,17 @@ impl Format {
         self.get_string(MEDIA_FORMAT_KEY_MIME)
     }
 
+    /// Sets `csd-{index}` for any index (there is no three-buffer limit at the NDK level; vendor decoders may take
+    /// more). NDK copies the bytes into the format.
     pub fn set_csd(&mut self, index: usize, data: &[u8]) -> Result<()> {
-        let key = match index {
-            0 => "csd-0",
-            1 => "csd-1",
-            2 => "csd-2",
-            _ => return Err(MediaCodecError::new(ErrorCategory::Invalid, "set_csd", 0)),
-        };
-        self.set_buffer(key, data);
+        let key = format!("csd-{index}");
+        self.set_buffer(&key, data);
         Ok(())
     }
 
+    /// Copies out `csd-{index}`, if the format has it.
     pub fn csd(&self, index: usize) -> Option<Vec<u8>> {
-        match index {
-            0 => self.get_buffer("csd-0"),
-            1 => self.get_buffer("csd-1"),
-            2 => self.get_buffer("csd-2"),
-            _ => None,
-        }
+        self.get_buffer(&format!("csd-{index}"))
     }
 
     pub fn to_string_lossy(&self) -> String {

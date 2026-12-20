@@ -6,7 +6,8 @@
  */
 
 //! Audio-format helpers and decoders beyond AAC and Opus: FLAC (`audio/flac`), MP3 (`audio/mpeg`), AMR-NB
-//! (`audio/3gpp`) and AMR-WB (`audio/amr-wb`).
+//! (`audio/3gpp`) and AMR-WB (`audio/amr-wb`). Vorbis (`audio/vorbis`, also part of the [`AudioCodec`] enum) lives
+//! in [`crate::vorbis`].
 //!
 //! Everything here is deliberately split between pure, host-testable functions/structs (header parsers, `csd-0`
 //! builders and NDK-independent `MediaFormat` descriptions) and thin high-level decoders that reuse the shared
@@ -30,6 +31,7 @@ use crate::audio_decoder::{AacDecoder, MIME_AAC, MIME_OPUS};
 use crate::audio_pcm::{AudioSampleSpec, ENCODING_PCM_FLOAT, PcmBlock};
 use crate::error::{MediaCodecError, Result};
 use crate::ffi::{Format, decoder_is_available};
+use crate::format_spec::FrameTransform;
 
 pub const MIME_FLAC: &str = "audio/flac";
 /// MPEG audio (MP3) as used by Android MediaCodec (`c2.android.mp3.decoder`).
@@ -37,6 +39,8 @@ pub const MIME_MP3: &str = "audio/mpeg";
 /// AMR-NB audio. Note that `video/3gpp` is H.263 video, a different MIME.
 pub const MIME_AMR_NB: &str = "audio/3gpp";
 pub const MIME_AMR_WB: &str = "audio/amr-wb";
+/// Vorbis audio. The parsers, `MediaFormat` description and decoder live in [`crate::vorbis`].
+pub const MIME_VORBIS: &str = "audio/vorbis";
 
 /// The audio codecs this crate knows about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -47,17 +51,19 @@ pub enum AudioCodec {
     Mp3,
     AmrNb,
     AmrWb,
+    Vorbis,
 }
 
 impl AudioCodec {
     /// Every supported audio codec, in documentation order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Aac,
         Self::Opus,
         Self::Flac,
         Self::Mp3,
         Self::AmrNb,
         Self::AmrWb,
+        Self::Vorbis,
     ];
 
     /// The Android MediaCodec MIME type used to probe/create the decoder.
@@ -69,6 +75,7 @@ impl AudioCodec {
             Self::Mp3 => MIME_MP3,
             Self::AmrNb => MIME_AMR_NB,
             Self::AmrWb => MIME_AMR_WB,
+            Self::Vorbis => MIME_VORBIS,
         }
     }
 
@@ -81,6 +88,7 @@ impl AudioCodec {
             MIME_MP3 => Some(Self::Mp3),
             MIME_AMR_NB => Some(Self::AmrNb),
             MIME_AMR_WB => Some(Self::AmrWb),
+            MIME_VORBIS => Some(Self::Vorbis),
             _ => None,
         }
     }
@@ -425,6 +433,26 @@ impl FlacDecoder {
         self.inner.queue(frame, pts_us)
     }
 
+    /// Like [`Self::queue`], but appends an explicit trailer to this frame only (the configured frame transform is
+    /// replaced for this call). See [`crate::format_spec::FrameTransform`].
+    pub fn queue_with_suffix(&mut self, frame: &[u8], pts_us: i64, suffix: &[u8]) -> Result<()> {
+        if !flac_frame_has_sync(frame) {
+            return Err(MediaCodecError::corrupted(
+                "FLAC decoder expects one raw FLAC audio frame starting with the frame sync code, not fLaC metadata or Ogg framing",
+            ));
+        }
+        self.inner.queue_with_suffix(frame, pts_us, suffix)
+    }
+
+    /// Sets the transform applied to every subsequent payload frame (identity by default). CSD is never transformed.
+    pub fn set_frame_transform(&mut self, transform: FrameTransform) {
+        self.inner.set_frame_transform(transform);
+    }
+
+    pub fn frame_transform(&self) -> &FrameTransform {
+        self.inner.frame_transform()
+    }
+
     /// Signals end of stream; EOS is queued on the next [`Self::drain`].
     pub fn signal_end_of_stream(&mut self) {
         self.inner.signal_end_of_stream();
@@ -716,6 +744,22 @@ impl Mp3Decoder {
         self.inner.queue(frame, pts_us)
     }
 
+    /// Like [`Self::queue`], but appends an explicit trailer to this frame only (the configured frame transform is
+    /// replaced for this call). See [`crate::format_spec::FrameTransform`].
+    pub fn queue_with_suffix(&mut self, frame: &[u8], pts_us: i64, suffix: &[u8]) -> Result<()> {
+        let _header = parse_mp3_frame(frame)?;
+        self.inner.queue_with_suffix(frame, pts_us, suffix)
+    }
+
+    /// Sets the transform applied to every subsequent payload frame (identity by default). CSD is never transformed.
+    pub fn set_frame_transform(&mut self, transform: FrameTransform) {
+        self.inner.set_frame_transform(transform);
+    }
+
+    pub fn frame_transform(&self) -> &FrameTransform {
+        self.inner.frame_transform()
+    }
+
     /// Signals end of stream; EOS is queued on the next [`Self::drain`].
     pub fn signal_end_of_stream(&mut self) {
         self.inner.signal_end_of_stream();
@@ -987,6 +1031,22 @@ impl AmrDecoder {
     pub fn queue(&mut self, frame: &[u8], pts_us: i64) -> Result<()> {
         let _header = parse_amr_frame(self.variant, frame)?;
         self.inner.queue(frame, pts_us)
+    }
+
+    /// Like [`Self::queue`], but appends an explicit trailer to this frame only (the configured frame transform is
+    /// replaced for this call). See [`crate::format_spec::FrameTransform`].
+    pub fn queue_with_suffix(&mut self, frame: &[u8], pts_us: i64, suffix: &[u8]) -> Result<()> {
+        let _header = parse_amr_frame(self.variant, frame)?;
+        self.inner.queue_with_suffix(frame, pts_us, suffix)
+    }
+
+    /// Sets the transform applied to every subsequent payload frame (identity by default). CSD is never transformed.
+    pub fn set_frame_transform(&mut self, transform: FrameTransform) {
+        self.inner.set_frame_transform(transform);
+    }
+
+    pub fn frame_transform(&self) -> &FrameTransform {
+        self.inner.frame_transform()
     }
 
     /// Signals end of stream; EOS is queued on the next [`Self::drain`].
@@ -1581,7 +1641,7 @@ mod tests {
 
     #[test]
     fn audio_codec_maps_every_mime_and_host_availability_is_false_without_negative_caching() {
-        assert_eq!(AudioCodec::ALL.len(), 6);
+        assert_eq!(AudioCodec::ALL.len(), 7);
         let expected = [
             (AudioCodec::Aac, "audio/mp4a-latm"),
             (AudioCodec::Opus, "audio/opus"),
@@ -1589,6 +1649,7 @@ mod tests {
             (AudioCodec::Mp3, "audio/mpeg"),
             (AudioCodec::AmrNb, "audio/3gpp"),
             (AudioCodec::AmrWb, "audio/amr-wb"),
+            (AudioCodec::Vorbis, "audio/vorbis"),
         ];
         for (codec, mime) in expected {
             let listed = AudioCodec::ALL.contains(&codec);
@@ -1607,8 +1668,9 @@ mod tests {
         assert_eq!(MIME_MP3, "audio/mpeg");
         assert_eq!(MIME_AMR_NB, "audio/3gpp");
         assert_eq!(MIME_AMR_WB, "audio/amr-wb");
+        assert_eq!(MIME_VORBIS, "audio/vorbis");
         assert_eq!(AudioCodec::from_mime("video/3gpp"), None);
-        assert_eq!(AudioCodec::from_mime("audio/vorbis"), None);
+        assert_eq!(AudioCodec::from_mime("audio/vorbis-not"), None);
         assert_eq!(AudioCodec::from_mime("audio/mp3"), None);
         assert_eq!(AudioCodec::from_mime(""), None);
     }

@@ -8,18 +8,19 @@
 //! Synchronous ByteBuffer AAC (`audio/mp4a-latm`) and Opus (`audio/opus`) decoders.
 //!
 //! `AacDecoder` doubles as the shared synchronous audio engine: FLAC, MP3 and AMR decoders from
-//! [`crate::audio_formats`] drive the same codec lifecycle and PCM pipeline (with zero, one or three codec-specific
-//! buffers, and with or without the float-first attempt).
+//! [`crate::audio_formats`] and [`crate::vorbis::VorbisDecoder`] drive the same codec lifecycle and PCM pipeline
+//! (with zero, one, two or three codec-specific buffers, and with or without the float-first attempt).
 //!
 //! Where float output is supported (AAC, Opus, FLAC), the decoder asks the platform for float PCM first and, if the
-//! configuration is refused, creates a fresh codec configured for 16-bit PCM. PCM16-only codecs (MP3, AMR) never
-//! request float. The actual output format is always read back from the codec: some MediaTek decoders accept the
+//! configuration is refused, creates a fresh codec configured for 16-bit PCM. PCM16-only codecs (MP3, AMR, Vorbis)
+//! never request float. The actual output format is always read back from the codec: some MediaTek decoders accept the
 //! float request but emit 16-bit samples and omit `pcm-encoding`. Output is copied into owned planar-f32
 //! [`PcmBlock`]s and every NDK guard is released before returning.
 
 use crate::audio_pcm::{AudioSampleSpec, AudioTimeline, ENCODING_PCM_FLOAT, PcmBlock, PcmBuffer, PcmEncoding};
 use crate::error::{ErrorCategory, MediaCodecError, Result};
 use crate::ffi::{BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, Codec, Format, OutputEvent};
+use crate::format_spec::{BufferSuffix, FrameTransform};
 
 pub const MEDIA_CODEC_DECODER_NAME: &str = "MediaCodec (Android)";
 pub const MIME_AAC: &str = "audio/mp4a-latm";
@@ -51,6 +52,9 @@ pub struct AacDecoder {
     /// Whether the codec supports float PCM output and should be asked for it first. AAC, Opus and FLAC do; the
     /// AOSP MP3 and AMR soft decoders only produce 16-bit PCM, so those never make a float attempt.
     try_float_samples: bool,
+    /// Trailer policy applied to every queued payload buffer (identity by default). CSD and the EOS buffer are
+    /// never transformed.
+    frame_transform: FrameTransform,
     codec_specific_data_should_be_resubmitted: bool,
     output_sample_spec: Option<AudioSampleSpec>,
     pcm: PcmBuffer,
@@ -139,6 +143,17 @@ impl AacDecoder {
         Self::new_with_prepared(mime, container_sample_spec, codec_specific_data, true)
     }
 
+    /// Like [`Self::new_with_codec_specific_data_buffers`], but never requests float PCM (PCM16-only codecs such as
+    /// Vorbis, whose AOSP C2 decoder has no float `pcm-encoding`).
+    pub(crate) fn new_with_codec_specific_data_buffers_pcm16(
+        mime: &'static str,
+        container_sample_spec: AudioSampleSpec,
+        codec_specific_data: &[&[u8]],
+    ) -> Result<Self> {
+        let codec_specific_data = copy_codec_specific_data_buffers(codec_specific_data)?;
+        Self::new_with_prepared(mime, container_sample_spec, codec_specific_data, false)
+    }
+
     /// Creates a CSD-less, 16-bit-PCM-only audio decoder (MP3, AMR-NB, AMR-WB). MediaCodec is configured with
     /// `mime`, `sample-rate` and `channel-count` only: no `csd-*`, no `pcm-encoding`. The platform never receives
     /// a float request for these codecs.
@@ -159,6 +174,7 @@ impl AacDecoder {
             codec_specific_data,
             requested_float_samples: false,
             try_float_samples,
+            frame_transform: FrameTransform::none(),
             codec_specific_data_should_be_resubmitted: false,
             output_sample_spec: None,
             pcm: PcmBuffer::new(),
@@ -269,6 +285,17 @@ impl AacDecoder {
         self.requested_float_samples
     }
 
+    /// The transform appended to every queued payload buffer (identity by default).
+    pub fn frame_transform(&self) -> &FrameTransform {
+        &self.frame_transform
+    }
+
+    /// Sets the transform applied to every subsequent payload buffer. It is not applied to codec-specific data,
+    /// codec-config resubmissions or the empty end-of-stream buffer.
+    pub fn set_frame_transform(&mut self, transform: FrameTransform) {
+        self.frame_transform = transform;
+    }
+
     pub const fn is_drained(&self) -> bool {
         self.drained
     }
@@ -315,8 +342,23 @@ impl AacDecoder {
         Ok(())
     }
 
-    /// Queues one raw AAC access unit with its presentation timestamp in microseconds.
+    /// Queues one raw AAC access unit with its presentation timestamp in microseconds. The active
+    /// [`Self::frame_transform`] (identity by default) is applied to the payload before it is submitted.
     pub fn queue(&mut self, data: &[u8], pts_us: i64) -> Result<()> {
+        let transform = self.frame_transform.clone();
+        self.queue_with_transform(data, pts_us, &transform)
+    }
+
+    /// Queues one payload buffer with an explicit trailer appended for this call only. The explicit suffix replaces
+    /// the configured frame transform for this buffer. `&[]` queues the raw payload.
+    pub fn queue_with_suffix(&mut self, data: &[u8], pts_us: i64, suffix: &[u8]) -> Result<()> {
+        let transform = FrameTransform::with_suffix(BufferSuffix::new(suffix.to_vec()));
+        self.queue_with_transform(data, pts_us, &transform)
+    }
+
+    /// Queues one payload buffer through an explicit [`FrameTransform`] for this call only; the configured
+    /// transform is replaced, not composed. Codec-specific data is resubmitted as before and is never transformed.
+    pub fn queue_with_transform(&mut self, data: &[u8], pts_us: i64, transform: &FrameTransform) -> Result<()> {
         if self.end_of_stream_pending || self.end_of_stream_queued || self.drained {
             return Err(MediaCodecError::with_description(
                 ErrorCategory::EndOfStream,
@@ -325,7 +367,12 @@ impl AacDecoder {
         }
         self.resubmit_codec_specific_data_if_needed()?;
         let presentation_time_us = u64::try_from(pts_us).unwrap_or(0);
-        self.queue_input_buffer(data, presentation_time_us, 0)?;
+        if transform.is_identity() {
+            self.queue_input_buffer(data, presentation_time_us, 0)?;
+        } else {
+            let transformed = transform.apply_checked(data)?;
+            self.queue_input_buffer(&transformed, presentation_time_us, 0)?;
+        }
         self.timeline.push_coded_frame_timestamp(pts_us);
         Ok(())
     }
@@ -920,6 +967,26 @@ impl OpusDecoder {
     /// Queues one raw Opus packet with its presentation timestamp in microseconds.
     pub fn queue(&mut self, data: &[u8], pts_us: i64) -> Result<()> {
         self.inner.queue(data, pts_us)
+    }
+
+    /// Queues one raw Opus packet with an explicit trailer appended for this call only; it replaces the configured
+    /// frame transform for this buffer.
+    pub fn queue_with_suffix(&mut self, data: &[u8], pts_us: i64, suffix: &[u8]) -> Result<()> {
+        self.inner.queue_with_suffix(data, pts_us, suffix)
+    }
+
+    /// Queues one raw Opus packet through an explicit [`FrameTransform`] for this call only.
+    pub fn queue_with_transform(&mut self, data: &[u8], pts_us: i64, transform: &FrameTransform) -> Result<()> {
+        self.inner.queue_with_transform(data, pts_us, transform)
+    }
+
+    /// Sets the transform applied to every subsequent payload packet (identity by default; CSD is never transformed).
+    pub fn set_frame_transform(&mut self, transform: FrameTransform) {
+        self.inner.set_frame_transform(transform);
+    }
+
+    pub fn frame_transform(&self) -> &FrameTransform {
+        self.inner.frame_transform()
     }
 
     /// Signals end of stream; EOS is queued on the next [`Self::drain`].
