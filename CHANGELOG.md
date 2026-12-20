@@ -1,8 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0-alpha.1] — 2026-12-21
 
-> Not published: the version stays `0.4.0-alpha.1` (`Cargo.toml` is unchanged). Host-tested only; no device run.
+> Released as `0.5.0-alpha.1` (2026-12-21). Host-tested only; no device run.
 
 ### Added
 - **Vorbis (`audio/vorbis`)** — `AudioCodec::Vorbis` and `MIME_VORBIS`, availability through
