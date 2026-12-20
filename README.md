@@ -1,0 +1,165 @@
+# tenlux-mediacodec
+
+Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec decoding** over the NDK ByteBuffer API.
+
+> **Status: alpha (`0.1.0-alpha.1`).** The pure Rust core is covered by host tests and the Android target compiles,
+> but this release has not yet been validated on a physical device. Pin an exact version and expect API changes.
+
+The crate is self-contained: it does not depend on Ladybird, `libmedia_rust`, `libgfx_rust`, `ak`, or any other media
+engine. On Android its only external dependency is [`ndk-sys`](https://crates.io/crates/ndk-sys) with the `media`
+feature. On other targets the same public API compiles, codec constructors return
+`ErrorCategory::NotImplemented`, and all parsers/converters remain usable and tested.
+
+## What it does
+
+- **Video decoding** — H.264 (Baseline/Main/Extended/High, 8-bit 4:2:0), H.265 (Main, 8-bit 4:2:0), and VP9
+  (profile 0, 8-bit 4:2:0, configured lazily from the first keyframe).
+- **Video configuration** — parses AVCDecoderConfigurationRecord / HEVCDecoderConfigurationRecord (and Annex-B
+  parameter-set fallbacks), builds Annex-B CSD buffers for `MediaFormat`, reads VP9 keyframe headers including
+  superframes, and splits access units into NAL units for decoders that require it (such as some MediaTek parts).
+- **Video output** — normalizes planar I420 and semi-planar NV12-like output (including Qualcomm, MediaTek and TI
+  vendor color-format aliases) into owned packed planar I420, honoring stride, slice height and crop. Every returned
+  frame owns its bytes; no NDK buffer guard can escape the decoder.
+- **AAC decoding** — `audio/mp4a-latm` with an AudioSpecificConfig, covering AAC-LC, HE-AAC (SBR) and HE-AAC v2
+  (PS) to the extent the platform codec supports them. Requests float PCM first and retries with a fresh 16-bit
+  codec if the request is refused. The actual output encoding is always read back from the codec (some MediaTek
+  decoders silently emit 16-bit and omit `pcm-encoding`).
+- **PCM output** — converts interleaved 16-bit or float PCM to owned planar `f32` blocks with presentation
+  timestamps. Partial sample frames are preserved across buffers. The buffer is a front-consumed `VecDeque<u8>`,
+  not a `Vec` shifted with `Vec::drain(..offset)` in the hot path.
+- **RAII and status handling** — `Format`, `Codec`, input/output buffer guards and high-level decoders release their
+  NDK resources on drop. Explicit `queue`, `release`, `flush`, `stop` and `release()` calls return the NDK status
+  instead of silently discarding it.
+- **Mid-stream reconfiguration** — `VideoDecoder::reconfigure` accepts a new H.264/H.265 configuration record;
+  `queue_frame` also detects a complete in-band SPS/PPS (VPS/SPS/PPS for H.265) whose decoding-relevant
+  configuration changed and transparently rebuilds the codec before queueing that keyframe. `AacDecoder::reconfigure`
+  rebuilds the AAC codec for a new AudioSpecificConfig. Old frames/PCM/timestamps from the old configuration are
+  discarded, and the old codec is stopped/deleted by RAII. The in-band video path and AAC reconfiguration are no-ops
+  for an identical configuration; an explicit `VideoDecoder::reconfigure` always rebuilds, like the original backend.
+
+## What it does not do
+
+- No encoders, no Surface/`ImageReader`/zero-copy rendering, no async callback mode.
+- No DRM, `MediaDrm`, CryptoInfo or secure buffers.
+- No MP3, Opus, Vorbis, FLAC or other audio codecs. AAC input is a raw access unit plus an AudioSpecificConfig; ADTS
+  framing is not parsed here.
+- No 10-bit, 4:2:2 or 4:4:4 video, and no RGB output. H.265 Main 10 and other unsupported profiles are rejected with
+  `NotImplemented`.
+- No H.265 enhancement layers / Dolby Vision, and no HDR mastering/display metadata or HDR10+ extraction.
+- H.264, H.265 and VP9 CICP is extracted from the bitstream (for H.265 the VUI colour description is parsed past
+  scaling lists, PCM, short-term reference picture sets and long-term reference pictures). HDR mastering/CTA/SEI
+  metadata is still not extracted by this crate; container colour metadata stays the caller's responsibility.
+- Alpha simplifications: video output has no reference-only intent tracking and no frame pool (each frame allocates
+  its own I420 `Vec`). Missing platform decoders are probed on each call, while successful probes are cached.
+- Not tested on a device in this change. Vendor decoder quirks beyond those inherited from Ladybird's reviewed
+  implementation may still surface.
+
+## Supported platform
+
+- Android, NDK MediaCodec synchronous ByteBuffer API. The original backend targets Android API 30+; this crate uses
+  the same NDK surface (`pcm-encoding` from API 28, `AMediaCodec_getName` from API 28). Other targets build but
+  cannot construct a codec.
+- Rust 1.88 or newer (edition 2024; the parsers use `is_multiple_of` and `as_chunks`).
+- On Android the dependency is `ndk-sys = { version = "0.5.0", features = ["media"] }`, which links `libmediandk`.
+
+## Build and test
+
+From this directory (`Libraries/LibMediaCodecs/Rust/tenlux-mediacodec`):
+
+```sh
+# Host: parsers, I420 conversion, PCM conversion, timeline and cache-policy tests.
+cargo check --all-targets
+cargo test
+
+# Android cross-check (no device needed; set NDK paths for your machine).
+export ANDROID_HOME=/root/android-sdk
+export ANDROID_NDK_HOME=/root/android-sdk/ndk/29.0.13599879
+cargo check --target aarch64-linux-android --all-targets
+```
+
+The browser workspace excludes this directory, so Cargo treats it as a standalone package even though it lives inside
+the Ladybird source tree. Ladybird depends on it through a path dependency; the exclude is what prevents Cargo from
+seeing two workspace roots.
+
+## Example
+
+A complete compilable example is in [`examples/android_sync_decode.rs`](examples/android_sync_decode.rs). It feeds
+demuxer-provided bytes (the placeholders must be replaced with real avcC/AudioSpecificConfig and access units):
+
+```rust
+use tenlux_mediacodec::{AacDecoder, Result, VideoCodec, VideoDecoder};
+
+fn decode_h264(avcc: &[u8], access_units: &[(i64, bool, Vec<u8>)]) -> Result<()> {
+    // `avcc` is the AVCDecoderConfigurationRecord (the contents of the mp4 `avcC` box).
+    let mut decoder = VideoDecoder::new(VideoCodec::H264, avcc)?;
+    for (pts_us, keyframe, data) in access_units {
+        decoder.queue_frame(data, *pts_us, *keyframe)?;
+        // collect ready pictures; copying happens before drain returns
+        for frame in decoder.drain()? {
+            let _i420 = (frame.width(), frame.height(), frame.y_plane(), frame.u_plane(), frame.v_plane());
+        }
+    }
+    decoder.signal_end_of_stream();
+    let _tail = decoder.drain()?;
+    decoder.flush()?; // NDK status is returned, not swallowed
+    decoder.release()
+}
+
+fn decode_aac(asc: &[u8], access_units: &[(i64, Vec<u8>)]) -> Result<()> {
+    let mut decoder = AacDecoder::new(48_000, 2, asc)?;
+    for (pts_us, data) in access_units {
+        decoder.queue(data, *pts_us)?;
+        for block in decoder.drain()? {
+            let _planar: &[Vec<f32>] = block.channels();
+        }
+    }
+    decoder.signal_end_of_stream();
+    let _last = decoder.drain()?;
+    decoder.release()
+}
+```
+
+Opaque guards also implement cancel-on-drop: if a dequeued input buffer is dropped without queueing it (including when
+the input does not fit its capacity), the slot is returned to MediaCodec empty.
+
+## Design notes from the review
+
+1. **Small input buffer.** `InputBuffer::queue_data` checks capacity before copying and returns `NotImplemented` if
+   the access unit is too large. The guard is then dropped and its `Drop` queues the slot back empty, matching the
+   audio path and fixing the video path's leaked/recycled-too-late slot.
+2. **Flush status.** `VideoDecoder::flush`, `AacDecoder::flush` and the raw `Codec::flush` return `Result<(), _>`.
+   No `let _ = codec.flush()` remains.
+3. **Availability cache.** Only successful `createDecoderByType` probes are cached. A `false` answer is never stored,
+   so a codec installed or enabled later in the process can be discovered. `clear_decoder_availability_cache()`
+   drops positive entries too.
+4. **Synchronous decode invariant.** The high-level decoders never expose an NDK buffer borrow. `drain` and
+   `take_frame` return owned `DecodedVideoFrame`/`PcmBlock` values only after the output buffer has been copied and
+   released. `Codec` checks lifecycle states (`Created -> Configured -> Running -> Stopped`) on lifecycle calls.
+5. **PCM hot path.** `PcmBuffer` consumes from the front of a `VecDeque<u8>`; it never calls `Vec::drain(..offset)`.
+   The regression test feeds thousands of one-frame blocks and checks FIFO values and that consumed bytes do not
+   accumulate.
+
+## Architecture and integration
+
+The publishable core in this crate is the single implementation used by Ladybird. The browser workspace excludes
+this directory and `Libraries/LibMediaCodecs/Rust/Cargo.toml` depends on it through a path dependency (the exclude
+is what prevents Cargo from seeing two workspace roots). In `libmediadecoders_rust`:
+
+- `mediacodec/{video_decoder,audio_decoder}.rs` are thin adapters over `tenlux_mediacodec::{VideoDecoder,AacDecoder}`;
+- `mediacodec/{audio_pcm,video_config,video_pixels,ffi}.rs` were removed and are re-exported from this crate;
+- the adapters keep Ladybird's `VideoFramePool`, `VideoBitstreamMetadataTracker`, codec capability checks,
+  `DecodeIntent::Reference`, channel-map/`AudioBlock` bridging, blacklist/fallback and lifecycle policies;
+- `fault_injection.rs` stays in the adapter so debug-only fallback tests keep their hooks.
+
+The crate's `DecodedVideoFrame` owns packed I420 bytes and `PcmBlock` owns planar f32 samples; the Ladybird adapter
+copies them into the existing frame pool and `AudioBlock`. Device-level validation of the integrated backends is still
+needed before a stable release.
+
+## Name, authorship and license
+
+The crate is named **`tenlux-mediacodec`** — the TenLux brand, with `mediacodec` stating the platform API rather than
+claiming to be a general-purpose decoder framework. It is not affiliated with Google or the Android Open Source
+Project.
+
+Copyright (c) 2026 TenLux. Portions are derived from the Ladybird MediaCodec backend and its codec parsers; the
+original Ladybird copyright notices are retained in those files. Licensed under **BSD-2-Clause**; see [LICENSE](LICENSE).

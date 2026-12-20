@@ -1,0 +1,30 @@
+# Copyright (c) 2026-present, TenLux.
+# Copyright (c) 2026-present, the Ladybird developers.
+#
+# SPDX-License-Identifier: BSD-2-Clause
+
+[package]
+name = "tenlux-mediacodec"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.88"
+license = "BSD-2-Clause"
+authors = ["TenLux"]
+description = "Engine-agnostic synchronous Android MediaCodec decoder core for H.264/H.265/VP9 and AAC"
+repository = "https://github.com/TenLux-dev/tenlux-mediacodec"
+readme = "README.md"
+keywords = ["android", "mediacodec", "decoder", "h264", "aac"]
+categories = ["multimedia::codecs", "api-bindings"]
+include = ["/src", "/examples", "/README.md", "/LICENSE", "/Cargo.toml"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-sys = { version = "0.5.0", features = ["media"] }
+
+[package.metadata.docs.rs]
+targets = ["aarch64-linux-android"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# The browser workspace excludes this directory, so Cargo treats it as a standalone package/workspace root even when
+# building from inside this directory. It can also be used as a path dependency by Ladybird without a workspace clash.
