@@ -159,7 +159,8 @@ needed before a stable release.
 
 The crate is named **`tenlux-mediacodec`** — the TenLux brand, with `mediacodec` stating the platform API rather than
 claiming to be a general-purpose decoder framework. It is not affiliated with Google or the Android Open Source
-Project.
+Project. It is an independent TenLux project that grew out of TenLux's Android port of the Ladybird engine: it is
+not an official Ladybird project and is not affiliated with or endorsed by the Ladybird Browser Initiative.
 
 Copyright (c) 2026 TenLux. Portions are derived from the Ladybird MediaCodec backend and its codec parsers; the
 original Ladybird copyright notices are retained in those files. Licensed under **BSD-2-Clause**; see [LICENSE](LICENSE).
