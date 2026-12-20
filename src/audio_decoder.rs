@@ -15,9 +15,10 @@
 use crate::audio_pcm::{AudioSampleSpec, AudioTimeline, ENCODING_PCM_FLOAT, PcmBlock, PcmBuffer, PcmEncoding};
 use crate::error::{ErrorCategory, MediaCodecError, Result};
 use crate::ffi::{BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, Codec, Format, OutputEvent};
-use crate::video_config::MIME_AAC;
 
 pub const MEDIA_CODEC_DECODER_NAME: &str = "MediaCodec (Android)";
+pub const MIME_AAC: &str = "audio/mp4a-latm";
+pub const MIME_OPUS: &str = "audio/opus";
 
 const INPUT_WAIT_TIMEOUT_US: i64 = 5_000;
 const INPUT_QUEUE_ATTEMPTS: u32 = 200;
@@ -411,4 +412,106 @@ mod tests {
         };
         assert_eq!(error.category(), ErrorCategory::NotImplemented);
     }
+    #[test]
+    fn opus_head_parses_48khz_stereo_pre_skip() {
+        // OpusHead, version 1, 2 channels, pre-skip 384, 48000 Hz, gain 0, family 0
+        let packet = [0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 0x01, 0x02, 0x80, 0x01, 0x80, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let head = parse_opus_head(&packet).expect("OpusHead 48kHz stereo");
+        assert_eq!(head.version, 1);
+        assert_eq!(head.channel_count, 2);
+        assert_eq!(head.pre_skip, 384);
+        assert_eq!(head.input_sample_rate, 48000);
+        assert_eq!(head.mapping_family, 0);
+    }
+
+    #[test]
+    fn opus_head_rejects_truncated_bad_magic_family2_and_version0() {
+        assert!(parse_opus_head(&[0x4f, 0x70]).is_err());
+        let mut bad = [0u8; 19];
+        bad[..8].copy_from_slice(b"OpusHead");
+        bad[8] = 1;
+        bad[9] = 2;
+        bad[18] = 2;
+        assert!(parse_opus_head(&bad).is_err());
+        let mut v = [0u8; 19];
+        v[..8].copy_from_slice(b"OpusHead");
+        v[8] = 0;
+        assert!(parse_opus_head(&v).is_err());
+    }
+}
+
+
+/// Opus identification header (the `OpusHead` packet / CodecPrivate / OpusSpecificBox payload).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpusHead {
+    pub version: u8,
+    pub channel_count: u8,
+    pub pre_skip: u16,
+    pub input_sample_rate: u32,
+    pub output_gain: i16,
+    pub mapping_family: u8,
+}
+
+/// Parses the OpusHead packet (magic `OpusHead`, version, channels, pre-skip, input rate, output gain,
+/// mapping family). Returns `Corrupted` on malformed bytes. Container parsers (Matroska/WebM `CodecPrivate`,
+/// Ogg `OpusHead`, ISOBMFF `dOps`) feed the raw packet here; an `audio/opus` decoder cannot be configured
+/// without the identification header.
+pub fn parse_opus_head(data: &[u8]) -> Result<OpusHead> {
+    if data.len() < 19 {
+        return Err(MediaCodecError::corrupted("OpusHead packet is truncated"));
+    }
+    if !data.starts_with(b"OpusHead") {
+        return Err(MediaCodecError::corrupted("OpusHead packet does not start with the OpusHead magic"));
+    }
+    let version = data[8];
+    if version != 1 {
+        return Err(MediaCodecError::not_implemented(format!("OpusHead version {version} is not supported")));
+    }
+    let channel_count = data[9];
+    if channel_count == 0 || channel_count > 8 {
+        return Err(MediaCodecError::corrupted("OpusHead channel count is out of the supported range"));
+    }
+    let pre_skip = u16::from_le_bytes([data[10], data[11]]);
+    let input_sample_rate = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+    if input_sample_rate == 0 || input_sample_rate > 768_000 {
+        return Err(MediaCodecError::not_implemented("OpusHead input sample rate is outside the handled range"));
+    }
+    let output_gain = i16::from_le_bytes([data[16], data[17]]);
+    let mapping_family = data[18];
+    if mapping_family > 1 {
+        return Err(MediaCodecError::not_implemented(format!(
+            "Opus mapping family {mapping_family} is not supported yet"
+        )));
+    }
+    Ok(OpusHead {
+        version,
+        channel_count,
+        pre_skip,
+        input_sample_rate,
+        output_gain,
+        mapping_family,
+    })
+}
+
+/// Builds the `audio/opus` `MediaFormat` from an `OpusHead`: `csd-0` = the raw OpusHead packet (Android accepts
+/// the identification header as codec-specific data), `sample-rate`/`channel-count` from the header. The caller
+/// reads `pre_skip` and discards those samples after the first drain; this crate does not drop them.
+pub fn opus_media_format(head: &OpusHead, request_float_samples: bool) -> Result<Format> {
+    let mut format = Format::new()?;
+    format.set_mime(MIME_OPUS)?;
+    let sample_rate = i32::try_from(head.input_sample_rate)
+        .map_err(|_| MediaCodecError::invalid("Opus sample rate does not fit MediaFormat"))?;
+    format.set_i32("sample-rate", sample_rate);
+    format.set_i32("channel-count", i32::from(head.channel_count));
+    if request_float_samples {
+        format.set_i32("pcm-encoding", ENCODING_PCM_FLOAT);
+    }
+    // The NDK does not parse OpusHead itself: the whole packet is the csd-0 the platform expects (identification
+    // header, not the codec-private of container): copy it verbatim so the platform sees version/channels/pre-skip.
+    let mut csd = Vec::new();
+    csd.try_reserve_exact(head.pre_skip as usize + 19)
+        .map_err(|_| MediaCodecError::memory("Failed to allocate the OpusHead csd-0"))?;
+    csd.extend_from_slice(&head.pre_skip.to_le_bytes());
+    format.set_csd(0, &csd)?;
+    Ok(format)
 }

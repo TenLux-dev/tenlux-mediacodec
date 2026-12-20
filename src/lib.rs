@@ -12,8 +12,8 @@
 //! * [`video_decoder::VideoDecoder`] — H.264, H.265 and lazily configured VP9 decoding into owned planar I420
 //!   frames;
 //! * [`audio_decoder::AacDecoder`] — AAC (LC/SBR/PS as supported by the platform) into owned planar f32 blocks;
-//! * [`video_config`] — self-contained H.264/H.265 configuration-record and VP9 keyframe-header parsers that build
-//!   the Annex-B CSD buffers `MediaFormat` expects;
+//! * [`video_config`] — self-contained H.264/H.265 configuration-record, VP9 keyframe-header and AV1 `av1C` parsers
+//!   that build the CSD buffers `MediaFormat` expects (`csd-0` is the whole box; `csd-1` holds configOBUs);
 //! * [`video_pixels`] — crop/stride/slice-height and vendor color-format aware I420 conversion;
 //! * [`audio_pcm`] — PCM timeline tracking and interleaved 16-bit/float to planar f32 conversion;
 //! * [`ffi`] — RAII over raw NDK handles, buffer guards and status checks.
@@ -36,15 +36,17 @@ pub mod video_config;
 pub mod video_decoder;
 pub mod video_pixels;
 
-pub use audio_decoder::{AacDecoder, AudioDecoder};
+pub use audio_decoder::{AacDecoder, AudioDecoder, OpusHead, parse_opus_head, opus_media_format};
 pub use audio_pcm::{
     AudioSampleSpec, AudioTimeline, ENCODING_PCM_16BIT, ENCODING_PCM_FLOAT, PcmBlock, PcmBuffer, PcmEncoding,
 };
 pub use error::{ErrorCategory, MediaCodecError, Result};
 pub use ffi::{clear_decoder_availability_cache, decoder_is_available};
 pub use video_config::{
-    CodingIndependentCodePoints, ColorMetadata, Size, VideoCodec, VideoConfig, frame_nal_units,
-    parse_h264_configuration, parse_h265_configuration, parse_video_configuration, vp9_configuration_from_keyframe,
+    Av1CodecConfiguration, CodingIndependentCodePoints, ColorMetadata, Size, VideoCodec, VideoConfig,
+    av1_configuration_from_codec_configuration, frame_nal_units, parse_av1_codec_configuration,
+    parse_av1_configuration, parse_h264_configuration, parse_h265_configuration, parse_video_configuration,
+    vp9_configuration_from_keyframe,
 };
 pub use video_decoder::{DecodedVideoFrame, QueueOutcome, VideoDecoder};
 pub use video_pixels::{I420PlaneLayout, OutputColorFormat, OutputLayout, copy_output_to_i420};
@@ -52,7 +54,10 @@ pub use video_pixels::{I420PlaneLayout, OutputColorFormat, OutputLayout, copy_ou
 pub const MIME_AVC: &str = video_config::MIME_AVC;
 pub const MIME_HEVC: &str = video_config::MIME_HEVC;
 pub const MIME_VP9: &str = video_config::MIME_VP9;
+pub const MIME_AV1: &str = video_config::MIME_AV1;
+pub const MIME_VP8: &str = video_config::MIME_VP8;
 pub const MIME_AAC: &str = video_config::MIME_AAC;
+pub const MIME_OPUS: &str = audio_decoder::MIME_OPUS;
 
 /// Version of this crate from Cargo, useful in diagnostics without a separate build script.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

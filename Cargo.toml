@@ -5,15 +5,15 @@
 
 [package]
 name = "tenlux-mediacodec"
-version = "0.1.0-alpha.1"
+version = "0.2.0-alpha.1"
 edition = "2024"
 rust-version = "1.88"
 license = "BSD-2-Clause"
 authors = ["TenLux"]
-description = "Engine-agnostic synchronous Android MediaCodec decoder core for H.264/H.265/VP9 and AAC"
+description = "Engine-agnostic synchronous Android MediaCodec decoder core for H.264/H.265/VP8/VP9/AV1 and AAC/Opus"
 repository = "https://github.com/TenLux-dev/tenlux-mediacodec"
 readme = "README.md"
-keywords = ["android", "mediacodec", "decoder", "h264", "aac"]
+keywords = ["android", "mediacodec", "decoder", "h264", "h265", "vp8", "vp9", "av1", "aac", "opus"]
 categories = ["multimedia", "api-bindings"]
 include = ["/src", "/examples", "/README.md", "/LICENSE", "/Cargo.toml"]
 

@@ -2,8 +2,12 @@
 
 Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec decoding** over the NDK ByteBuffer API.
 
-> **Status: alpha (`0.1.0-alpha.1`).** The pure Rust core is covered by host tests and the Android target compiles,
+> **Status: alpha (`0.2.0-alpha.1`).** The pure Rust core is covered by host tests (38) and the Android target compiles,
 > but this release has not yet been validated on a physical device. Pin an exact version and expect API changes.
+
+> AV1 (`video/av01`, `av1C` CSD), Opus (`audio/opus`, `OpusHead` CSD-0) and VP8 (`video/x-vnd.on2.vp8`, lazy like VP9)
+> are now offerable to MediaCodec when the platform has a decoder; otherwise the existing `decoder_is_available` gate
+> and clear error messages keep the pre-0.2 behaviour (the FFmpeg fallback stays engine-side, not in this crate).
 
 The crate is self-contained: it does not depend on Ladybird, `libmedia_rust`, `libgfx_rust`, `ak`, or any other media
 engine. On Android its only external dependency is [`ndk-sys`](https://crates.io/crates/ndk-sys) with the `media`
@@ -64,18 +68,21 @@ feature. On other targets the same public API compiles, codec constructors retur
 
 ## Build and test
 
-From this directory (`Libraries/LibMediaCodecs/Rust/tenlux-mediacodec`):
+From this directory:
 
 ```sh
-# Host: parsers, I420 conversion, PCM conversion, timeline and cache-policy tests.
+# Host: 38 tests (32 from 0.1.0 + 6 new av1C/OpusHead tests), clippy clean.
 cargo check --all-targets
-cargo test
+cargo test --lib
+cargo clippy --lib -- -D warnings
 
 # Android cross-check (no device needed; set NDK paths for your machine).
 export ANDROID_HOME=/root/android-sdk
 export ANDROID_NDK_HOME=/root/android-sdk/ndk/29.0.13599879
-cargo check --target aarch64-linux-android --all-targets
+cargo check --lib --target aarch64-linux-android
 ```
+
+The crate version is `0.2.0-alpha.1`.
 
 The browser workspace excludes this directory, so Cargo treats it as a standalone package even though it lives inside
 the Ladybird source tree. Ladybird depends on it through a path dependency; the exclude is what prevents Cargo from

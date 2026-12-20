@@ -491,7 +491,7 @@ fn in_band_configuration(codec: VideoCodec, nal_units: &[&[u8]]) -> Option<Video
                 && nal_units.iter().any(|nal| h265_nal_type(nal) == Some(33))
                 && nal_units.iter().any(|nal| h265_nal_type(nal) == Some(34))
         }
-        VideoCodec::Vp9 => return None,
+        VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Av1 => return None,
     };
     if !complete_sets {
         return None;
@@ -504,7 +504,7 @@ fn in_band_configuration(codec: VideoCodec, nal_units: &[&[u8]]) -> Option<Video
     match codec {
         VideoCodec::H264 => parse_h264_configuration(&annex_b).ok(),
         VideoCodec::H265 => parse_h265_configuration(&annex_b).ok(),
-        VideoCodec::Vp9 => None,
+        VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Av1 => None,
     }
 }
 

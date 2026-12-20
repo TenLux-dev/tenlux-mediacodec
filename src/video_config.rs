@@ -17,6 +17,8 @@ use crate::error::{ErrorCategory, MediaCodecError, Result};
 pub const MIME_AVC: &str = "video/avc";
 pub const MIME_HEVC: &str = "video/hevc";
 pub const MIME_VP9: &str = "video/x-vnd.on2.vp9";
+pub const MIME_AV1: &str = "video/av01";
+pub const MIME_VP8: &str = "video/x-vnd.on2.vp8";
 pub const MIME_AAC: &str = "audio/mp4a-latm";
 
 const ANNEX_B_START_CODE: [u8; 4] = [0, 0, 0, 1];
@@ -28,6 +30,8 @@ pub enum VideoCodec {
     H264,
     H265,
     Vp9,
+    Vp8,
+    Av1,
 }
 
 impl VideoCodec {
@@ -36,6 +40,8 @@ impl VideoCodec {
             Self::H264 => MIME_AVC,
             Self::H265 => MIME_HEVC,
             Self::Vp9 => MIME_VP9,
+            Self::Vp8 => MIME_VP8,
+            Self::Av1 => MIME_AV1,
         }
     }
 }
@@ -1358,6 +1364,10 @@ pub fn parse_video_configuration(codec: VideoCodec, initialization_data: &[u8]) 
         VideoCodec::Vp9 => Err(MediaCodecError::not_implemented(
             "VP9 MediaCodec decoder is configured lazily from its first keyframe",
         )),
+        VideoCodec::Vp8 => Err(MediaCodecError::not_implemented(
+            "VP8 MediaCodec decoder is configured lazily from its first keyframe",
+        )),
+        VideoCodec::Av1 => parse_av1_configuration(initialization_data),
     }
 }
 
@@ -1388,6 +1398,7 @@ pub fn frame_nal_units(codec: VideoCodec, data: &[u8], nal_unit_length_size: u8)
             Ok(units)
         }
         VideoCodec::Vp9 => Ok(vec![data]),
+        VideoCodec::Vp8 | VideoCodec::Av1 => Ok(vec![data]),
     }
 }
 
@@ -1399,7 +1410,144 @@ pub fn nal_unit_is_parameter_set(codec: VideoCodec, nal_unit: &[u8]) -> bool {
         VideoCodec::H264 => matches!(first & 0x1F, 7 | 8),
         VideoCodec::H265 => nal_unit.len() >= 2 && matches!((first >> 1) & 0x3F, 32..=34),
         VideoCodec::Vp9 => false,
+        VideoCodec::Vp8 | VideoCodec::Av1 => false,
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// AV1
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The parsed `av1C` (AV1CodecConfigurationRecord) box, enough to build an Android AV1 MediaFormat CSD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Av1CodecConfiguration {
+    pub profile: u8,
+    pub level: u8,
+    pub tier: u8,
+    pub bit_depth: u8,
+    pub monochrome: bool,
+    pub chroma_subsampling_x: bool,
+    pub chroma_subsampling_y: bool,
+    pub chroma_sample_position: u8,
+    pub initial_presentation_delay_minus_one: Option<u8>,
+    pub config_obus: Vec<u8>,
+}
+
+/// Parses the `av1C` box (AV1CodecConfigurationRecord, ISO-BMFF) the way Android's MediaCodec accepts it as
+/// `csd-0`. Only the fixed header and the optional `configOBUs` are read; width/height are intentionally absent
+/// (the decoder learns them from the first frame, like VP9). The CSD bytes are the whole box.
+pub fn parse_av1_codec_configuration(data: &[u8]) -> Result<Av1CodecConfiguration> {
+    if data.len() < 4 {
+        return Err(MediaCodecError::corrupted("AV1 codec configuration is truncated"));
+    }
+    let marker_and_version = data[0];
+    if marker_and_version & 0x80 == 0 {
+        return Err(MediaCodecError::corrupted("AV1 codec configuration marker bit is not set"));
+    }
+    let version = marker_and_version & 0x7F;
+    if version > 1 {
+        return Err(MediaCodecError::not_implemented(format!(
+            "AV1 codec configuration version {version} is not supported"
+        )));
+    }
+    let byte1 = data[1];
+    let profile = byte1 >> 5;
+    let level = byte1 & 0x1F;
+    let byte2 = data[2];
+    let tier = byte2 >> 7;
+    let high_bitdepth = (byte2 >> 6) & 1;
+    let twelve_bit = (byte2 >> 5) & 1;
+    let bit_depth = if twelve_bit != 0 { 12 } else if high_bitdepth != 0 { 10 } else { 8 };
+    let monochrome = (byte2 >> 4) & 1 != 0;
+    let chroma_subsampling_x = (byte2 >> 3) & 1 != 0;
+    let chroma_subsampling_y = (byte2 >> 2) & 1 != 0;
+    let chroma_sample_position = byte2 & 0x3;
+    let byte3 = data[3];
+    let initial_presentation_delay_present = (byte3 >> 5) & 1 != 0;
+    let mut cursor = 4usize;
+    let initial_presentation_delay_minus_one = if initial_presentation_delay_present {
+        if data.len() < cursor + 1 {
+            return Err(MediaCodecError::corrupted("AV1 codec configuration delay field is truncated"));
+        }
+        let value = data[cursor] & 0x0F;
+        cursor += 1;
+        Some(value)
+    } else {
+        None
+    };
+    let config_obus = if version == 1 {
+        if cursor >= data.len() {
+            Vec::new()
+        } else {
+            let mut length = 0u64;
+            let mut leb_bytes = 0usize;
+            while cursor + leb_bytes < data.len() {
+                let byte = data[cursor + leb_bytes];
+                leb_bytes += 1;
+                length |= ((byte & 0x7F) as u64) << (7 * (leb_bytes - 1));
+                if byte & 0x80 == 0 {
+                    break;
+                }
+                if leb_bytes >= 8 {
+                    return Err(MediaCodecError::corrupted("AV1 codec configuration leb128 is too long"));
+                }
+            }
+            if leb_bytes == 0 || cursor + leb_bytes > data.len() {
+                return Err(MediaCodecError::corrupted("AV1 codec configuration leb128 length is truncated"));
+            }
+            let start = cursor + leb_bytes;
+            let end = start + usize::try_from(length).unwrap_or(usize::MAX);
+            if end > data.len() {
+                return Err(MediaCodecError::corrupted("AV1 codec configuration OBUs are truncated"));
+            }
+            let _ = cursor;
+            data[start..end].to_vec()
+        }
+    } else {
+        Vec::new()
+    };
+    Ok(Av1CodecConfiguration {
+        profile,
+        level,
+        tier,
+        bit_depth,
+        monochrome,
+        chroma_subsampling_x,
+        chroma_subsampling_y,
+        chroma_sample_position,
+        initial_presentation_delay_minus_one,
+        config_obus,
+    })
+}
+
+/// Builds an AV1 `VideoConfig` from an `av1C` box: width/height are unknown until the first frame (the decoder
+/// learns them from `output format changed`), so `coded_size`/`display_size` are 0x0 and the caller must resize
+/// after the first decoded frame. The CSD is the av1C bytes as `csd-0`; configOBUs (version==1) are `csd-1`.
+pub fn av1_configuration_from_codec_configuration(data: &[u8]) -> Result<VideoConfig> {
+    let av1c = parse_av1_codec_configuration(data)?;
+    if av1c.bit_depth != 8 {
+        return Err(MediaCodecError::not_implemented("tenlux-mediacodec supports only 8-bit AV1"));
+    }
+    let mut csd = vec![data.to_vec()];
+    if !av1c.config_obus.is_empty() {
+        csd.push(av1c.config_obus);
+    }
+    Ok(VideoConfig {
+        codec: VideoCodec::Av1,
+        mime: MIME_AV1,
+        coded_size: Size::new(0, 0),
+        display_size: Size::new(0, 0),
+        csd,
+        nal_unit_length_size: 0,
+        reorder_frames: 0,
+        color_metadata: ColorMetadata::default(),
+    })
+}
+
+/// Parses the configuration known before the first frame. AV1 accepts an `av1C` box (AV1CodecConfigurationRecord);
+/// VP8 and VP9 are configured lazily from their first keyframe.
+pub fn parse_av1_configuration(data: &[u8]) -> Result<VideoConfig> {
+    av1_configuration_from_codec_configuration(data)
 }
 
 #[cfg(test)]
@@ -1544,6 +1692,50 @@ mod tests {
         assert_eq!(config.color_metadata.cicp.matrix_coefficients, 2);
         let error = vp9_configuration_from_keyframe(&[0x49, 0x83, 0x42]).unwrap_err();
         assert_eq!(error.category(), ErrorCategory::NeedsResubmission);
+    }
+
+    #[rustfmt::skip]
+    const AV1C_8BIT_420_PROFILE0_LEVEL31: [u8; 4] = [
+        0x81, 0x1f, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn av1c_parses_marker_profile_level_tier_bit_depth() {
+        let parsed = parse_av1_codec_configuration(&AV1C_8BIT_420_PROFILE0_LEVEL31).expect("av1C 8-bit");
+        assert_eq!(parsed.profile, 0);
+        assert_eq!(parsed.level, 31);
+        assert_eq!(parsed.tier, 0);
+        assert_eq!(parsed.bit_depth, 8);
+        assert!(!parsed.monochrome);
+        assert!(!parsed.chroma_subsampling_x);
+        assert!(!parsed.chroma_subsampling_y);
+    }
+
+    #[test]
+    fn av1c_rejects_truncated_and_unmarked_and_version2() {
+        assert!(parse_av1_codec_configuration(&[0x01, 0x1f]).is_err());
+        assert!(parse_av1_codec_configuration(&[0x00, 0x1f, 0x80, 0x00]).is_err());
+        assert!(parse_av1_codec_configuration(&[0x82, 0x1f, 0x80, 0x00]).is_err());
+    }
+
+    #[test]
+    fn av1c_config_obus_version1_leb128_roundtrip() {
+        let av1c = [0x81u8, 0x1f, 0x00, 0x00, 0x03, 0x01, 0x02, 0x03];
+        let parsed = parse_av1_codec_configuration(&av1c).expect("v1 leb128");
+        assert_eq!(parsed.config_obus, vec![0x01, 0x02, 0x03]);
+        let config = av1_configuration_from_codec_configuration(&av1c).expect("8-bit av1C -> VideoConfig");
+        assert_eq!(config.codec, VideoCodec::Av1);
+        assert_eq!(config.mime, MIME_AV1);
+        assert_eq!(config.csd.len(), 2);
+        assert_eq!(config.csd[0], av1c.to_vec());
+        assert_eq!(config.csd[1], vec![0x01, 0x02, 0x03]);
+        assert_eq!(config.coded_size, Size::new(0, 0));
+    }
+
+    #[test]
+    fn av1c_10bit_is_not_implemented_yet() {
+        let av1c = [0x81u8, 0x1f, 0x40, 0x00];
+        assert!(av1_configuration_from_codec_configuration(&av1c).is_err());
     }
 
     #[test]
