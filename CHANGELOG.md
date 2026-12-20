@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0-alpha.3] — 2026-12-21
 
 ### Fixed
 - **Opus MediaCodec codec-specific data (`csd-0`, `csd-1`, `csd-2`)** — `opus_media_format` and
