@@ -5,7 +5,7 @@
 > Prepared as `0.5.0-alpha.2` (2026-12-21) after the M8 device run of `0.5.0-alpha.1` on a Moto G60s
 > (`M8-DEVICE-TEST-050.md`). Host-tested, Android-compiled and the AV1 fix was re-run on the same Moto G60s in
 > M10: both high-level AV1 constructors decoded 10/10 frames at 320x240 through `c2.android.av1-dav1d.decoder`
-> (see "Device verification" below). Not published yet. No API was removed; existing signatures are unchanged and
+> (see "Device verification" below). Released as `0.5.0-alpha.2` (2026-12-21). No API was removed; existing signatures are unchanged and
 > six host tests were added (87 -> 93).
 
 ### Fixed
@@ -111,7 +111,7 @@
   detected; use `reconfigure_with_dimensions`). `new_with_dimensions` applies to H.264/H.265/AV1/MPEG-4 only.
   The M10 repeat used the same 320x240 FFmpeg/libaom stream on one device (`c2.android.av1-dav1d.decoder`);
   other resolutions/encoders and the second AV1 decoder (`c2.android.av1.decoder`, GAV1) were not tested.
-- `0.5.0-alpha.2` was not published/pushed from this branch; the lead publishes in M9.
+- `0.5.0-alpha.2` was published to crates.io by the lead after merge to main.
 
 ## [0.5.0-alpha.1] — 2026-12-21
 
