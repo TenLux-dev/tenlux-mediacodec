@@ -2,7 +2,7 @@
 
 Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec decoding** over the NDK ByteBuffer API.
 
-> **Status: alpha.** The pure Rust core is covered by host tests (57) and the Android target compiles, but this
+> **Status: alpha.** The pure Rust core is covered by host tests (73) and the Android target compiles, but this
 > release has not yet been validated on a physical device. Pin an exact version and expect API changes.
 
 > AV1 (`video/av01`, `av1C` CSD), Opus (`audio/opus`, `csd-0` = full `OpusHead`, `csd-1` = codec delay/pre-skip
@@ -15,6 +15,13 @@ Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec d
 > frames) and AMR-NB/AMR-WB (`audio/3gpp`, `audio/amr-wb`, CSD-less storage-format ToC frames) have parsers,
 > `MediaFormat` descriptions and high-level decoders too. They share the AAC/Opus PCM pipeline and the same
 > `decoder_is_available(mime)` gate. Device decoding of the new formats has not been tested yet.
+>
+> H.263 (`video/3gpp`, no CSD; configured lazily from the first intra picture header, including the baseline
+> SQCIF/QCIF/CIF/4CIF/16CIF source formats and the H.263+ custom picture format) and MPEG-4 Part 2
+> (`video/mp4v-es`, `csd-0` = the ESDS `DecoderSpecificInfo` VOS/VOL bytes, width/height parsed from a rectangular
+> VOL) have parsers and `VideoDecoder` paths too. Neither has been tested on a device yet. On the Moto G60s,
+> `video/mp4v-es` is served only by vendor `c2.mtk.mpeg4.decoder` (AOSP `c2.android.mpeg4.decoder` is disabled), so
+> the MPEG-4 path there depends on that vendor decoder.
 
 The crate is self-contained: it does not depend on Ladybird, `libmedia_rust`, `libgfx_rust`, `ak`, or any other media
 engine. On Android its only external dependency is [`ndk-sys`](https://crates.io/crates/ndk-sys) with the `media`
@@ -25,11 +32,16 @@ feature. On other targets the same public API compiles, codec constructors retur
 
 - **Video decoding** — H.264 (Baseline/Main/Extended/High, 8-bit 4:2:0), H.265 (Main, 8-bit 4:2:0), VP8 (8-bit
   4:2:0, no CSD, configured lazily from the first keyframe header including its coded width/height), VP9 (profile 0,
-  8-bit 4:2:0, configured lazily from the first keyframe), and AV1 (8-bit 4:2:0 via an `av1C` configuration record;
-  the first frame's output format supplies the picture size).
+  8-bit 4:2:0, configured lazily from the first keyframe), AV1 (8-bit 4:2:0 via an `av1C` configuration record;
+  the first frame's output format supplies the picture size), H.263 (`video/3gpp`: no CSD, configured lazily from
+  the first intra picture's header; baseline SQCIF/QCIF/CIF/4CIF/16CIF and H.263+ `UFEP=1` fixed/custom `CPFMT`
+  sizes) and MPEG-4 Part 2 (`video/mp4v-es`: `csd-0` = ESDS `DecoderSpecificInfo`, rectangular VOL width/height
+  when present, VOP access units submitted whole).
 - **Video configuration** — parses AVCDecoderConfigurationRecord / HEVCDecoderConfigurationRecord (and Annex-B
   parameter-set fallbacks), builds Annex-B CSD buffers for `MediaFormat`, reads VP8 keyframe dimensions and VP9
-  keyframe headers including superframes, parses `av1C`, and splits access units into NAL units for decoders that
+  keyframe headers including superframes, parses `av1C`, reads H.263 picture headers (baseline `PTYPE` and
+  H.263+ `PLUSPTYPE`/`CPFMT`), extracts the ESDS `DecoderSpecificInfo` (`0x03`/`0x04`/`0x05` descriptors, 1–4-byte
+  lengths) and MPEG-4 rectangular VOL dimensions, and splits access units into NAL units for decoders that
   require it (such as some MediaTek parts).
 - **Video output** — normalizes planar I420 and semi-planar NV12-like output (including Qualcomm, MediaTek and TI
   vendor color-format aliases) into owned packed planar I420, honoring stride, slice height and crop. Every returned
@@ -90,15 +102,36 @@ feature. On other targets the same public API compiles, codec constructors retur
 - **RAII and status handling** — `Format`, `Codec`, input/output buffer guards and high-level decoders release their
   NDK resources on drop. Explicit `queue`, `release`, `flush`, `stop` and `release()` calls return the NDK status
   instead of silently discarding it.
-- **Mid-stream reconfiguration** — `VideoDecoder::reconfigure` accepts a new H.264/H.265 configuration record;
-  `queue_frame` also detects a complete in-band SPS/PPS (VPS/SPS/PPS for H.265) whose decoding-relevant
-  configuration changed and transparently rebuilds the codec before queueing that keyframe. `AacDecoder::reconfigure`
+- **Mid-stream reconfiguration** — `VideoDecoder::reconfigure` accepts a new H.264/H.265 configuration record or
+  new MPEG-4 Part 2 `DecoderSpecificInfo`; `queue_frame` also detects a complete in-band SPS/PPS (VPS/SPS/PPS for
+  H.265) whose decoding-relevant configuration changed and transparently rebuilds the codec before queueing that
+  keyframe. H.263 has no explicit configuration record: `new(H263, ..)` is lazy from the first intra picture and
+  `reconfigure` returns `Invalid`. H.263 picture-size changes and MPEG-4 in-band VOL headers in later access units
+  are not detected; create a new H.263 decoder for a different size. `AacDecoder::reconfigure`
   rebuilds the AAC codec for a new AudioSpecificConfig; `OpusDecoder::reconfigure` does the same for a new OpusHead.
   Old frames/PCM/timestamps from the old configuration are discarded, and the old codec is stopped/deleted by RAII.
   The in-band video path and AAC/Opus reconfiguration are no-ops for an identical configuration; an explicit
   `FlacDecoder::reconfigure` accepts new FLAC metadata, and `Mp3Decoder::reconfigure` accepts a first frame
   header with the new sample rate/channel count (AMR has no CSD and a fixed format). `VideoDecoder::reconfigure`
   always rebuilds, like the original backend.
+
+## Video codecs
+
+| Codec | Android MIME | Configuration / API | Codec-specific data | Input per `queue_frame` call | Notes / limits |
+|---|---|---|---|---|---|
+| H.264 | `video/avc` | `VideoDecoder::new(H264, avcC)`; in-band SPS/PPS reconfigure | `csd-0`/`csd-1` = Annex-B SPS/PPS | length-prefixed or Annex-B access unit (split into NAL units) | 8-bit 4:2:0, Baseline/Main/Extended/High |
+| H.265 | `video/hevc` | `VideoDecoder::new(H265, hvcC)`; in-band VPS/SPS/PPS reconfigure | `csd-0` = Annex-B VPS/SPS/PPS | as above | 8-bit Main 4:2:0 only |
+| VP8 | `video/x-vnd.on2.vp8` | lazy from first keyframe (`vp8_configuration_from_keyframe`) | none | whole access unit | 8-bit 4:2:0; keyframe header gives width/height |
+| VP9 | `video/x-vnd.on2.vp9` | lazy from first keyframe (`vp9_configuration_from_keyframe`) | none | whole access unit | 8-bit 4:2:0 profile 0 |
+| AV1 | `video/av01` | `VideoDecoder::new(Av1, av1C)`; size from output format | `csd-0` = `av1C`, `csd-1` = configOBUs if version 1 | whole access unit | 8-bit 4:2:0; `coded_size` is 0x0 until the first output |
+| H.263 | `video/3gpp` | lazy from first intra picture (`h263_configuration_from_picture_header`); `VideoDecoder::new(H263, &[])` | none (`csd` empty) | whole H.263 byte-stream access unit starting with PSC | baseline short header + H.263+ `UFEP=1` fixed/custom `CPFMT`; first picture must be intra; PB/B/EI/EP rejected; no in-band size changes; keyframe flag from container |
+| MPEG-4 Part 2 | `video/mp4v-es` | `VideoDecoder::new(Mpeg4, dsi)` where `dsi` is the ESDS `DecoderSpecificInfo` from `parse_esds_decoder_specific_info`; `mpeg4_configuration_from_esds` combines extraction and config building | `csd-0` = decoder-specific info (VOS/VOL bytes), never the whole `esds` | whole VOP byte-stream access unit | width/height parsed from a rectangular VOL if present, else 0x0; VOS-only DSI accepted with 0x0; non-rectangular VOL `NotImplemented`; in-band VOL/size change not handled; keyframe from container; on Moto vendor MTK only |
+
+Availability for every row is `decoder_is_available(mime)`; only positive probe results are cached. The M0
+inventory (`dumpsys media.player` on Moto G60s, SDK 31) found AOSP `c2.android.h263.decoder` and vendor
+`c2.mtk.h263.decoder` advertised for `video/3gpp`. For `video/mp4v-es`, only vendor `c2.mtk.mpeg4.decoder` is in
+the effective list: `c2.android.mpeg4.decoder` exists in the XML but is `enabled="false"`. Being advertised in
+`dumpsys` is not a decode test.
 
 ## Audio codecs
 
@@ -145,6 +178,19 @@ pick the vendor MP3 decoder. Being advertised in `dumpsys` is not a decode test.
   metadata is still not extracted by this crate; container colour metadata stays the caller's responsibility.
 - VP8 support is the CSD-less lazy path (keyframe header gives width/height); no VP8-specific extensions beyond what
   MediaCodec decodes from the bitstream are handled here.
+- H.263 limits: only the baseline short header and H.263+ `PLUSPTYPE` with `UFEP=1` are parsed; PB-frames,
+  improved PB-frames, B/EI/EP pictures return `NotImplemented`, and a `UFEP=0` intra header cannot supply the size
+  on the first picture. Optional H.263+ coding modes are not interpreted. Width/height are taken once from the first
+  intra picture; later picture-size changes are not detected and no CSD is ever sent. `reconfigure` is `Invalid`
+  for H.263 (create a new decoder). The keyframe flag is the container's. No device test.
+- MPEG-4 Part 2 limits: `parse_esds_decoder_specific_info` extracts only the first `DecoderSpecificInfo` (tag
+  `0x05`) under `DecoderConfigDescriptor` (tag `0x04`) inside `ES_Descriptor` (tag `0x03`), accepting an `esds`
+  box, a FullBox payload (version 0) or a bare `ES_Descriptor`; `objectTypeIndication` is not validated there. `csd-0` is
+  the DSI verbatim. Only rectangular VOLs are parsed, and only through their width/height (and timing fields); a
+  VOS-only DSI gives 0x0 sizes. In-band VOL headers and mid-stream size changes are not detected; B-frame/reorder
+  handling is not implemented (`reorder_frames = 0`, keyframe flag from the container). On the Moto G60s only
+  vendor `c2.mtk.mpeg4.decoder` serves `video/mp4v-es` (AOSP `c2.android.mpeg4.decoder` is disabled; AOSP's soft
+  decoder covers Simple profile), and Advanced Simple tools/B-frames depend on that vendor decoder. No device test.
 - Alpha simplifications: video output has no reference-only intent tracking and no frame pool (each frame allocates
   its own I420 `Vec`). Missing platform decoders are probed on each call, while successful probes are cached.
 - FLAC limits: STREAMINFO sample rate 1..655350 Hz, 1..8 channels, bits per sample 8/16/24/32 (other values are
@@ -167,9 +213,10 @@ pick the vendor MP3 decoder. Being advertised in `dumpsys` is not a decode test.
   cleared (14-bit output); neither was verified on a device. 160/320 samples per 20 ms frame, mono.
 - Not tested on a device in this change (host tests and the aarch64 Android compile check only). Vendor decoder
   quirks beyond those inherited from Ladybird's reviewed implementation may still surface; in particular the
-  VP8/AV1 lazy paths, Opus `OpusHead`/three-buffer CSD/decode loop, and the new FLAC/MP3/AMR decoders have no
-  physical-device validation yet. FLAC/MP3/AMR availability on the Moto G60s is known only from the `dumpsys`
-  inventory, not from actual decoding.
+  VP8/AV1/H.263 lazy paths, the MPEG-4 Part 2 CSD/VOL/ESDS path, Opus `OpusHead`/three-buffer CSD/decode loop, and
+  the new FLAC/MP3/AMR decoders have no physical-device validation yet. H.263/MPEG-4/FLAC/MP3/AMR availability on
+  the Moto G60s is known only from the `dumpsys` inventory, not from actual decoding; MPEG-4 Part 2 there is
+  vendor MTK-only.
 
 ## Supported platform
 
@@ -184,7 +231,7 @@ pick the vendor MP3 decoder. Being advertised in `dumpsys` is not a decode test.
 From this directory:
 
 ```sh
-# Host: 57 tests (46 from alpha.3 + 11 FLAC/MP3/AMR/AudioCodec tests), clippy clean.
+# Host: 73 tests (57 from 0.3.0-alpha.1 + 16 H.263/MPEG-4/ESDS/VOL tests), clippy clean.
 cargo check --all-targets
 cargo test --lib
 cargo clippy --lib -- -D warnings

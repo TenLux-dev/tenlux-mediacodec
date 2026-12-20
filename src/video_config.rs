@@ -9,8 +9,11 @@
 //!
 //! H.264 and H.265 arrive either as an ISO-BMFF configuration record or as Annex-B parameter sets and are converted
 //! to the Annex-B CSD buffers `MediaFormat` accepts. VP8 and VP9 have no parameter sets, so their layout is taken
-//! lazily from the first keyframe (for VP8 the keyframe header carries the coded width and height). The parsers are
-//! intentionally self-contained and use only the standard library.
+//! lazily from the first keyframe (for VP8 the keyframe header carries the coded width and height). H.263 has no
+//! CSD either: its baseline (and H.263+ custom-format) picture header states the picture size, so the decoder is
+//! configured lazily from the first intra picture. MPEG-4 Part 2 takes its `csd-0` from the ESDS
+//! `DecoderSpecificInfo` (VOS/VOL bytes) and reads the width/height from a rectangular VOL header when one is
+//! present. The parsers are intentionally self-contained and use only the standard library.
 
 use crate::bit_reader::{BitReader, RbspBitReader};
 use crate::error::{ErrorCategory, MediaCodecError, Result};
@@ -21,6 +24,8 @@ pub const MIME_VP9: &str = "video/x-vnd.on2.vp9";
 pub const MIME_AV1: &str = "video/av01";
 pub const MIME_VP8: &str = "video/x-vnd.on2.vp8";
 pub const MIME_AAC: &str = "audio/mp4a-latm";
+pub const MIME_H263: &str = "video/3gpp";
+pub const MIME_MPEG4: &str = "video/mp4v-es";
 
 const ANNEX_B_START_CODE: [u8; 4] = [0, 0, 0, 1];
 const MAXIMUM_REORDER_FRAME_COUNT: u8 = 16;
@@ -33,6 +38,8 @@ pub enum VideoCodec {
     Vp9,
     Vp8,
     Av1,
+    H263,
+    Mpeg4,
 }
 
 impl VideoCodec {
@@ -43,6 +50,8 @@ impl VideoCodec {
             Self::Vp9 => MIME_VP9,
             Self::Vp8 => MIME_VP8,
             Self::Av1 => MIME_AV1,
+            Self::H263 => MIME_H263,
+            Self::Mpeg4 => MIME_MPEG4,
         }
     }
 }
@@ -1401,8 +1410,637 @@ pub fn vp8_configuration_from_keyframe(data: &[u8]) -> Result<VideoConfig> {
     })
 }
 
-/// Parses the configuration known before the first frame. VP8 and VP9 require a keyframe and therefore return
-/// `NotImplemented` here; use [`vp8_configuration_from_keyframe`] or [`vp9_configuration_from_keyframe`] instead.
+// ---------------------------------------------------------------------------------------------------------------
+// H.263
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A picture coding type from the H.263 `PTYPE` field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum H263PictureType {
+    Intra,
+    Inter,
+}
+
+/// The source format named by an H.263 picture header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum H263SourceFormat {
+    Sqcif,
+    Qcif,
+    Cif,
+    Cif4,
+    Cif16,
+    Custom,
+}
+
+impl H263SourceFormat {
+    /// Nominal luma size of a fixed H.263 source format, or `None` for a custom picture format.
+    pub const fn size(self) -> Option<Size> {
+        match self {
+            Self::Sqcif => Some(Size::new(128, 96)),
+            Self::Qcif => Some(Size::new(176, 144)),
+            Self::Cif => Some(Size::new(352, 288)),
+            Self::Cif4 => Some(Size::new(704, 576)),
+            Self::Cif16 => Some(Size::new(1408, 1152)),
+            Self::Custom => None,
+        }
+    }
+}
+
+/// The fields extracted from an H.263 picture header. Baseline short headers name a fixed source format; the
+/// H.263+ extended `PTYPE`/`PLUSPTYPE` form with `UFEP=1` can also carry a custom picture format (`CPFMT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct H263PictureHeader {
+    pub temporal_reference: u8,
+    pub picture_type: H263PictureType,
+    pub source_format: H263SourceFormat,
+    /// Coded and display size in luma samples. H.263 has no cropping or conformance window here.
+    pub size: Size,
+    /// True when the size came from the H.263+ custom picture format (CPFMT) fields.
+    pub custom_picture_format: bool,
+    /// True when the picture header uses the H.263+ extended `PTYPE` (`PLUSPTYPE`).
+    pub plus_ptype: bool,
+}
+
+fn h263_standard_format(code: u8) -> Option<(H263SourceFormat, Size)> {
+    match code {
+        1 => Some((H263SourceFormat::Sqcif, Size::new(128, 96))),
+        2 => Some((H263SourceFormat::Qcif, Size::new(176, 144))),
+        3 => Some((H263SourceFormat::Cif, Size::new(352, 288))),
+        4 => Some((H263SourceFormat::Cif4, Size::new(704, 576))),
+        5 => Some((H263SourceFormat::Cif16, Size::new(1408, 1152))),
+        _ => None,
+    }
+}
+
+/// Checks for the byte-aligned 22-bit H.263 picture start code (value `0x20`): the stream starts with
+/// `00 00 8x`, because the first 22 bits of the big-endian word `0x00008000` are the PSC and the remaining two
+/// bits of the third byte belong to the temporal reference. This is the same test as
+/// `(word & 0xFFFFFC00) == 0x00008000`.
+pub fn h263_starts_with_picture_start_code(data: &[u8]) -> bool {
+    data.len() >= 3 && data[0] == 0 && data[1] == 0 && (data[2] & 0xFC) == 0x80
+}
+
+fn h263_read_baseline_ptype(
+    reader: &mut BitReader<'_>,
+    format: u8,
+    temporal_reference: u8,
+) -> Result<H263PictureHeader> {
+    let (source_format, size) = h263_standard_format(format)
+        .ok_or_else(|| MediaCodecError::corrupted("H.263 PTYPE uses the forbidden source format code (0)"))?;
+    // Remaining baseline PTYPE bits: picture coding type (0 = intra, 1 = inter), unrestricted/long motion
+    // vectors, syntax-based arithmetic coding, advanced prediction and the PB-frame flag.
+    let picture_type = if reader.read_bit() {
+        H263PictureType::Inter
+    } else {
+        H263PictureType::Intra
+    };
+    let _long_vectors = reader.read_bit();
+    let _syntax_based_arithmetic_coding = reader.read_bit();
+    let _advanced_prediction = reader.read_bit();
+    let pb_frame = reader.read_bit();
+    if reader.has_overrun() {
+        return Err(MediaCodecError::corrupted("H.263 baseline PTYPE is truncated"));
+    }
+    if pb_frame {
+        return Err(MediaCodecError::not_implemented("H.263 PB-frames are not supported"));
+    }
+    Ok(H263PictureHeader {
+        temporal_reference,
+        picture_type,
+        source_format,
+        size,
+        custom_picture_format: false,
+        plus_ptype: false,
+    })
+}
+
+/// Parses the first picture header of a byte-aligned H.263 access unit. The access unit must start with the
+/// picture start code; no leading zeros or container framing are skipped.
+///
+/// Supported picture headers are the H.263 baseline `PTYPE` (fixed SQCIF/QCIF/CIF/4CIF/16CIF source formats), the
+/// H.263+ `PLUSPTYPE` with `UFEP=1` for those fixed formats, and the H.263+ custom picture format (`CPFMT`) with
+/// `UFEP=1`. PB-frames, improved PB-frames, B-pictures and enhancement-layer pictures are not interpreted and
+/// return `NotImplemented`. A `PLUSPTYPE` with `UFEP=0` does not repeat the source format; an intra picture in
+/// that form returns `NotImplemented` because the size is only known from a previous picture.
+pub fn h263_picture_header(data: &[u8]) -> Result<H263PictureHeader> {
+    if !h263_starts_with_picture_start_code(data) {
+        return Err(MediaCodecError::corrupted(
+            "H.263 picture does not start with the 22-bit picture start code (00 00 8x)",
+        ));
+    }
+    let mut reader = BitReader::new(data);
+    let picture_start_code = reader.read_bits::<u32>(22);
+    debug_assert_eq!(picture_start_code, 0x20);
+    let temporal_reference = reader.read_bits::<u8>(8);
+
+    // PTYPE, first 8 of its 13 bits: marker (1), H.263 id (0), split-screen, camera and freeze-picture flags,
+    // followed by the 3-bit source format code.
+    let marker = reader.read_bit();
+    let h263_identifier = reader.read_bit();
+    let _split_screen_indicator = reader.read_bit();
+    let _camera_indicator = reader.read_bit();
+    let _freeze_picture_release = reader.read_bit();
+    let format = reader.read_bits::<u8>(3);
+    if reader.has_overrun() {
+        return Err(MediaCodecError::corrupted("H.263 picture header is truncated in PTYPE"));
+    }
+    if !marker {
+        return Err(MediaCodecError::corrupted("H.263 PTYPE marker bit is not set"));
+    }
+    if h263_identifier {
+        return Err(MediaCodecError::corrupted("H.263 PTYPE identifier bit is set"));
+    }
+
+    if format != 6 && format != 7 {
+        return h263_read_baseline_ptype(&mut reader, format, temporal_reference);
+    }
+
+    // H.263+ extended PTYPE: UFEP (3 bits), then when UFEP=1 the 18-bit OPPTYPE and the 9-bit MPPTYPE.
+    let ufep = reader.read_bits::<u8>(3);
+    if reader.has_overrun() {
+        return Err(MediaCodecError::corrupted("H.263+ picture header is truncated in UFEP"));
+    }
+    if ufep > 1 {
+        return Err(MediaCodecError::corrupted(format!("H.263+ UFEP value {ufep} is reserved")));
+    }
+
+    let mut opptype_format = None;
+    if ufep == 1 {
+        let format = reader.read_bits::<u8>(3);
+        let _custom_picture_clock_frequency = reader.read_bit();
+        let _unrestricted_motion_vectors = reader.read_bit();
+        let _syntax_based_arithmetic_coding = reader.read_bit();
+        let _advanced_prediction = reader.read_bit();
+        let _advanced_intra_coding = reader.read_bit();
+        let _deblocking_filter = reader.read_bit();
+        let _slice_structured = reader.read_bit();
+        let _reference_picture_selection = reader.read_bit();
+        let _independent_segment_decoding = reader.read_bit();
+        let _alternative_inter_vlc = reader.read_bit();
+        let _modified_quantization = reader.read_bit();
+        let opptype_marker = reader.read_bit();
+        reader.skip_bits(3);
+        if reader.has_overrun() {
+            return Err(MediaCodecError::corrupted("H.263+ OPPTYPE is truncated"));
+        }
+        if !opptype_marker {
+            return Err(MediaCodecError::corrupted("H.263+ OPPTYPE marker bit is not set"));
+        }
+        opptype_format = Some(format);
+    }
+
+    // MPPTYPE: picture type code (3 bits), reserved (2 bits), no_rounding (1 bit), reserved (4 bits).
+    let picture_type_code = reader.read_bits::<u8>(3);
+    reader.skip_bits(2);
+    let _no_rounding = reader.read_bit();
+    reader.skip_bits(4);
+    if reader.has_overrun() {
+        return Err(MediaCodecError::corrupted("H.263+ MPPTYPE is truncated"));
+    }
+    let picture_type = match picture_type_code {
+        0 => H263PictureType::Intra,
+        1 => H263PictureType::Inter,
+        2 => return Err(MediaCodecError::not_implemented("H.263+ improved PB-frames are not supported")),
+        3 => return Err(MediaCodecError::not_implemented("H.263+ B-pictures are not supported")),
+        4 | 5 => {
+            return Err(MediaCodecError::not_implemented(
+                "H.263+ enhancement-layer pictures (EI/EP) are not supported",
+            ));
+        }
+        _ => return Err(MediaCodecError::corrupted("H.263+ MPPTYPE uses a reserved picture type")),
+    };
+    let Some(opptype_format) = opptype_format else {
+        return Err(if picture_type == H263PictureType::Inter {
+            MediaCodecError::with_description(
+                ErrorCategory::NeedsResubmission,
+                "H.263 MediaCodec decoder needs an intra picture to start",
+            )
+        } else {
+            MediaCodecError::not_implemented(
+                "H.263+ picture header without OPPTYPE (UFEP=0) does not carry the picture size; \
+                 the first picture must use UFEP=1",
+            )
+        });
+    };
+
+    let source_format = if opptype_format == 6 {
+        H263SourceFormat::Custom
+    } else {
+        h263_standard_format(opptype_format).map(|(format, _)| format).ok_or_else(|| {
+            MediaCodecError::corrupted("H.263+ OPPTYPE uses the forbidden (0) or reserved (7) source format code")
+        })?
+    };
+    let size = if source_format == H263SourceFormat::Custom {
+        // CPFMT: aspect_ratio_info (4 bits), width (9 bits, in units of 4 minus 1), marker, height (9 bits, in
+        // units of 4), optional extended pixel aspect ratio (8+8 bits).
+        let aspect_ratio_info = reader.read_bits::<u8>(4);
+        let width_field = reader.read_bits::<u16>(9);
+        let width_marker = reader.read_bit();
+        let height_field = reader.read_bits::<u16>(9);
+        if reader.has_overrun() {
+            return Err(MediaCodecError::corrupted("H.263+ custom picture format (CPFMT) is truncated"));
+        }
+        if !width_marker {
+            return Err(MediaCodecError::corrupted("H.263+ CPFMT marker bit is not set"));
+        }
+        if aspect_ratio_info == 15 {
+            reader.skip_bits(16); // par_width, par_height
+            if reader.has_overrun() {
+                return Err(MediaCodecError::corrupted("H.263+ CPFMT pixel aspect ratio is truncated"));
+            }
+        }
+        let width = (u32::from(width_field) + 1) * 4;
+        let height = u32::from(height_field) * 4;
+        if width == 0 || height == 0 {
+            return Err(MediaCodecError::corrupted("H.263+ CPFMT states a zero picture size"));
+        }
+        Size::new(width, height)
+    } else {
+        h263_standard_format(opptype_format)
+            .map(|(_, size)| size)
+            .ok_or_else(|| MediaCodecError::corrupted("H.263+ OPPTYPE uses a reserved source format code"))?
+    };
+
+    Ok(H263PictureHeader {
+        temporal_reference,
+        picture_type,
+        source_format,
+        size,
+        custom_picture_format: source_format == H263SourceFormat::Custom,
+        plus_ptype: true,
+    })
+}
+
+/// Builds the H.263 decoder configuration from the first intra picture. H.263 has no decoder-specific data
+/// (`csd` is empty and `nal_unit_length_size` is 0); the width and height come from the baseline short header's
+/// source format bits or from the H.263+ custom picture format (`CPFMT`). Changes of picture size later in the
+/// stream are not detected: the decoder is built once and the access units are submitted whole.
+pub fn h263_configuration_from_picture_header(data: &[u8]) -> Result<VideoConfig> {
+    let header = h263_picture_header(data)?;
+    if header.picture_type != H263PictureType::Intra {
+        return Err(MediaCodecError::with_description(
+            ErrorCategory::NeedsResubmission,
+            "H.263 MediaCodec decoder needs an intra picture to start",
+        ));
+    }
+    if header.size.width() == 0 || header.size.height() == 0 {
+        return Err(MediaCodecError::corrupted("H.263 picture header states a zero picture size"));
+    }
+    Ok(VideoConfig {
+        codec: VideoCodec::H263,
+        mime: MIME_H263,
+        coded_size: header.size,
+        display_size: header.size,
+        csd: Vec::new(),
+        nal_unit_length_size: 0,
+        reorder_frames: 0,
+        color_metadata: ColorMetadata::default(),
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// MPEG-4 Part 2 (ISO/IEC 14496-2)
+// ---------------------------------------------------------------------------------------------------------------
+
+const ES_DESCRIPTOR_TAG: u8 = 0x03;
+const DECODER_CONFIG_DESCRIPTOR_TAG: u8 = 0x04;
+const DECODER_SPECIFIC_INFO_TAG: u8 = 0x05;
+const MAXIMUM_DESCRIPTOR_LENGTH_BYTES: usize = 4;
+const DECODER_CONFIG_FIXED_FIELDS_LENGTH: usize = 13;
+const MPEG4_VISUAL_OBJECT_SEQUENCE_START_CODE: u8 = 0xB0;
+const MPEG4_VOL_START_CODE_FIRST: u8 = 0x20;
+const MPEG4_VOL_START_CODE_LAST: u8 = 0x2F;
+
+/// Reads one MPEG-4 descriptor (tag, expandable size of 1..=4 bytes, payload). Returns the tag, the payload and
+/// the offset just past the descriptor within `data`.
+fn read_mpeg4_descriptor(data: &[u8], offset: usize) -> Result<(u8, &[u8], usize)> {
+    let remaining = data
+        .get(offset..)
+        .ok_or_else(|| MediaCodecError::corrupted("ESDS descriptor offset is past the end of the input"))?;
+    let Some(&tag) = remaining.first() else {
+        return Err(MediaCodecError::corrupted("ESDS descriptor tag is truncated"));
+    };
+    let mut cursor = 1usize;
+    let mut length = 0usize;
+    let mut length_bytes = 0usize;
+    loop {
+        let Some(&byte) = remaining.get(cursor) else {
+            return Err(MediaCodecError::corrupted("ESDS descriptor length is truncated"));
+        };
+        cursor += 1;
+        length_bytes += 1;
+        length = (length << 7) | usize::from(byte & 0x7F);
+        if byte & 0x80 == 0 {
+            break;
+        }
+        if length_bytes == MAXIMUM_DESCRIPTOR_LENGTH_BYTES {
+            return Err(MediaCodecError::corrupted("ESDS descriptor length uses more than four bytes"));
+        }
+    }
+    let end = cursor
+        .checked_add(length)
+        .ok_or_else(|| MediaCodecError::corrupted("ESDS descriptor length overflows"))?;
+    if end > remaining.len() {
+        return Err(MediaCodecError::corrupted(format!(
+            "ESDS descriptor 0x{tag:02X} is truncated: its length exceeds the input"
+        )));
+    }
+    Ok((tag, &remaining[cursor..end], offset + end))
+}
+
+fn decoder_specific_info_in_decoder_config(content: &[u8]) -> Result<Option<Vec<u8>>> {
+    if content.len() < DECODER_CONFIG_FIXED_FIELDS_LENGTH {
+        return Err(MediaCodecError::corrupted("ESDS DecoderConfigDescriptor is truncated"));
+    }
+    // objectTypeIndication (1), streamType/upStream/reserved (1), bufferSizeDB (3), maxBitrate (4), avgBitrate (4).
+    let mut offset = DECODER_CONFIG_FIXED_FIELDS_LENGTH;
+    while offset < content.len() {
+        let (tag, payload, next) = read_mpeg4_descriptor(content, offset)?;
+        if tag == DECODER_SPECIFIC_INFO_TAG {
+            if payload.is_empty() {
+                return Err(MediaCodecError::corrupted("ESDS DecoderSpecificInfo is empty"));
+            }
+            return Ok(Some(payload.to_vec()));
+        }
+        offset = next;
+    }
+    Ok(None)
+}
+
+/// Extracts the MPEG-4 `DecoderSpecificInfo` (descriptor tag `0x05`) from an `esds` box payload.
+///
+/// The input is either a complete ISO-BMFF `esds` box (4-byte box size, `"esds"` type, then the FullBox payload), the
+/// FullBox payload itself (4-byte version/flags followed by an `ES_Descriptor`, tag `0x03`) or a bare
+/// `ES_Descriptor` starting with tag `0x03`. The descriptor nesting is
+/// `ES_Descriptor (0x03)` → `DecoderConfigDescriptor (0x04)` → `DecoderSpecificInfo (0x05)`; the optional ES
+/// descriptor fields (stream dependence, URL, OCR stream) and unknown sibling descriptors are skipped. Descriptor
+/// lengths may use one to four bytes.
+///
+/// The returned bytes are the **only** content of `DecoderSpecificInfo` (normally the MPEG-4 Visual VOS/VOL
+/// start-code sequence), never the surrounding `esds` box or descriptor headers. The `objectTypeIndication` is not
+/// checked by this generic extractor; for `video/mp4v-es` it is normally `0x20`.
+pub fn parse_esds_decoder_specific_info(esds: &[u8]) -> Result<Vec<u8>> {
+    // Also accept the complete box (`size` + "esds" + FullBox payload), not only its payload.
+    let esds = if esds.len() >= 8 && &esds[4..8] == b"esds" {
+        let box_size = u32::from_be_bytes([esds[0], esds[1], esds[2], esds[3]]) as usize;
+        let end = if box_size == 0 { esds.len() } else { box_size };
+        if end < 8 || end > esds.len() {
+            return Err(MediaCodecError::corrupted("esds box is truncated or has an invalid size"));
+        }
+        &esds[8..end]
+    } else {
+        esds
+    };
+    let es_descriptor = if esds.first() == Some(&ES_DESCRIPTOR_TAG) {
+        esds
+    } else if esds.len() >= 5 && esds[4] == ES_DESCRIPTOR_TAG {
+        if esds[0] != 0 {
+            return Err(MediaCodecError::not_implemented(format!(
+                "ESDS FullBox version {} is not supported",
+                esds[0]
+            )));
+        }
+        &esds[4..]
+    } else {
+        return Err(MediaCodecError::corrupted(
+            "ESDS does not start with an ES_Descriptor (tag 0x03) or with a FullBox header followed by one",
+        ));
+    };
+
+    let (tag, es, _) = read_mpeg4_descriptor(es_descriptor, 0)?;
+    if tag != ES_DESCRIPTOR_TAG {
+        return Err(MediaCodecError::corrupted("ESDS does not start with an ES_Descriptor (tag 0x03)"));
+    }
+    if es.len() < 3 {
+        return Err(MediaCodecError::corrupted("ESDS ES_Descriptor is truncated"));
+    }
+    let flags = es[2];
+    let mut cursor = 3usize;
+    if flags & 0x80 != 0 {
+        // streamDependenceFlag: dependsOn_ES_ID (16 bits).
+        cursor = cursor
+            .checked_add(2)
+            .ok_or_else(|| MediaCodecError::corrupted("ESDS ES_Descriptor optional fields overflow"))?;
+    }
+    if flags & 0x40 != 0 {
+        // URL_Flag: URLlength (8 bits) followed by URLstring.
+        let url_length = *es
+            .get(cursor)
+            .ok_or_else(|| MediaCodecError::corrupted("ESDS ES_Descriptor URLlength is missing"))?;
+        cursor = cursor
+            .checked_add(1)
+            .and_then(|value| value.checked_add(usize::from(url_length)))
+            .ok_or_else(|| MediaCodecError::corrupted("ESDS ES_Descriptor URLstring overflows"))?;
+    }
+    if flags & 0x20 != 0 {
+        // OCRstreamFlag: OCR_ES_ID (16 bits).
+        cursor = cursor
+            .checked_add(2)
+            .ok_or_else(|| MediaCodecError::corrupted("ESDS ES_Descriptor optional fields overflow"))?;
+    }
+    if cursor > es.len() {
+        return Err(MediaCodecError::corrupted("ESDS ES_Descriptor optional fields are truncated"));
+    }
+
+    let mut decoder_specific_info = None;
+    while cursor < es.len() {
+        let (tag, payload, next) = read_mpeg4_descriptor(es, cursor)?;
+        if tag == DECODER_CONFIG_DESCRIPTOR_TAG && decoder_specific_info.is_none() {
+            decoder_specific_info = decoder_specific_info_in_decoder_config(payload)?;
+        }
+        cursor = next;
+    }
+    decoder_specific_info.ok_or_else(|| {
+        MediaCodecError::corrupted(
+            "ESDS has no DecoderSpecificInfo (tag 0x05) inside a DecoderConfigDescriptor (tag 0x04)",
+        )
+    })
+}
+
+/// Fields of an MPEG-4 Part 2 Video Object Layer header needed for `MediaFormat` configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mpeg4VolHeader {
+    pub video_object_type_indication: u8,
+    pub video_object_layer_verid: u8,
+    pub aspect_ratio_info: u8,
+    pub vop_time_increment_resolution: u16,
+    pub fixed_vop_rate: bool,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn mpeg4_find_start_code(data: &[u8], predicate: impl Fn(u8) -> bool) -> Option<usize> {
+    data.windows(4)
+        .position(|window| window[0] == 0 && window[1] == 0 && window[2] == 1 && predicate(window[3]))
+}
+
+fn mpeg4_check_marker(reader: &mut BitReader<'_>, field: &str) -> Result<()> {
+    let marker = reader.read_bit();
+    if reader.has_overrun() {
+        return Err(MediaCodecError::corrupted(format!(
+            "MPEG-4 VOL header is truncated before {field}"
+        )));
+    }
+    if !marker {
+        return Err(MediaCodecError::corrupted(format!(
+            "MPEG-4 VOL marker bit is not set ({field})"
+        )));
+    }
+    Ok(())
+}
+
+/// Parses the first MPEG-4 Part 2 Video Object Layer header found in `data` (a bare VOL header or a
+/// `DecoderSpecificInfo` containing VOS/Visual Object/VOL start codes). Only rectangular video object layer
+/// shapes are interpreted; binary/shape-coded or grayscale VOLs return `NotImplemented`. Parsing stops after the
+/// 13-bit `video_object_layer_width`/`video_object_layer_height` fields and their marker bits.
+pub fn parse_mpeg4_vol(data: &[u8]) -> Result<Mpeg4VolHeader> {
+    let vol_start = mpeg4_find_start_code(data, |code| {
+        (MPEG4_VOL_START_CODE_FIRST..=MPEG4_VOL_START_CODE_LAST).contains(&code)
+    })
+    .ok_or_else(|| MediaCodecError::corrupted("MPEG-4 data has no VOL start code (00 00 01 20..2F)"))?;
+    let mut reader = BitReader::new(&data[vol_start + 4..]);
+
+    let _random_accessible_vol = reader.read_bit();
+    let video_object_type_indication = reader.read_bits::<u8>(8);
+    let is_object_layer_identifier = reader.read_bit();
+    let video_object_layer_verid = if is_object_layer_identifier {
+        let version = reader.read_bits::<u8>(4);
+        reader.skip_bits(3); // video_object_layer_priority
+        version
+    } else {
+        1
+    };
+    let aspect_ratio_info = reader.read_bits::<u8>(4);
+    if aspect_ratio_info == 15 {
+        reader.skip_bits(16); // par_width, par_height
+    }
+    let vol_control_parameters = reader.read_bit();
+    if vol_control_parameters {
+        reader.skip_bits(2); // chroma_format
+        let _low_delay = reader.read_bit();
+        let vbv_parameters = reader.read_bit();
+        if vbv_parameters {
+            reader.skip_bits(15); // first_half_bit_rate
+            mpeg4_check_marker(&mut reader, "after first_half_bit_rate")?;
+            reader.skip_bits(15); // latter_half_bit_rate
+            mpeg4_check_marker(&mut reader, "after latter_half_bit_rate")?;
+            reader.skip_bits(15); // first_half_vbv_buffer_size
+            mpeg4_check_marker(&mut reader, "after first_half_vbv_buffer_size")?;
+            reader.skip_bits(3); // latter_half_vbv_buffer_size
+            reader.skip_bits(11); // first_half_vbv_occupancy
+            mpeg4_check_marker(&mut reader, "after first_half_vbv_occupancy")?;
+            reader.skip_bits(15); // latter_half_vbv_occupancy
+            mpeg4_check_marker(&mut reader, "after latter_half_vbv_occupancy")?;
+        }
+    }
+    if reader.has_overrun() {
+        return Err(MediaCodecError::corrupted("MPEG-4 VOL header is truncated in its control parameters"));
+    }
+
+    let video_object_layer_shape = reader.read_bits::<u8>(2);
+    if video_object_layer_shape != 0 {
+        return Err(MediaCodecError::not_implemented(format!(
+            "only rectangular MPEG-4 VOL shape is supported (shape code {video_object_layer_shape})"
+        )));
+    }
+    mpeg4_check_marker(&mut reader, "before vop_time_increment_resolution")?;
+    let vop_time_increment_resolution = reader.read_bits::<u16>(16);
+    if vop_time_increment_resolution == 0 {
+        return Err(MediaCodecError::corrupted("MPEG-4 VOL vop_time_increment_resolution is zero"));
+    }
+    mpeg4_check_marker(&mut reader, "before fixed_vop_rate")?;
+    let fixed_vop_rate = reader.read_bit();
+    if fixed_vop_rate {
+        // fixed_vop_time_increment uses ceil(log2(vop_time_increment_resolution)) bits, at least one.
+        let time_increment_bits = if vop_time_increment_resolution > 1 {
+            (u32::BITS - u32::from(vop_time_increment_resolution - 1).leading_zeros()) as usize
+        } else {
+            1
+        };
+        reader.skip_bits(time_increment_bits);
+    }
+    mpeg4_check_marker(&mut reader, "before video_object_layer_width")?;
+    let width = u32::from(reader.read_bits::<u16>(13));
+    mpeg4_check_marker(&mut reader, "before video_object_layer_height")?;
+    let height = u32::from(reader.read_bits::<u16>(13));
+    mpeg4_check_marker(&mut reader, "after video_object_layer_height")?;
+    if width == 0 || height == 0 {
+        return Err(MediaCodecError::corrupted("MPEG-4 VOL states a zero width or height"));
+    }
+    Ok(Mpeg4VolHeader {
+        video_object_type_indication,
+        video_object_layer_verid,
+        aspect_ratio_info,
+        vop_time_increment_resolution,
+        fixed_vop_rate,
+        width,
+        height,
+    })
+}
+
+/// Builds the MPEG-4 Part 2 decoder configuration from the `DecoderSpecificInfo` bytes (`codec_private` /
+/// `csd-0`): the VOS/VOL start-code sequence extracted from the ESDS, not the whole `esds` box.
+///
+/// `csd-0` is set to `data` verbatim. When the bytes contain a rectangular VOL start code (`00 00 01 20..2F`),
+/// `coded_size` and `display_size` are read from the VOL width/height fields. A decoder-specific sequence with
+/// only a VOS start code (`00 00 01 B0`) and no VOL is accepted with 0x0 sizes (MediaCodec then learns the size
+/// from the bitstream, like the AV1 path); malformed or non-rectangular VOL headers are errors. Input without
+/// any VOS or VOL start code is `Corrupted`. In-band VOL headers in later access units are not detected and do
+/// not reconfigure the decoder.
+pub fn mpeg4_configuration_from_codec_private(data: &[u8]) -> Result<VideoConfig> {
+    if data.is_empty() {
+        return Err(MediaCodecError::corrupted("MPEG-4 decoder-specific information is empty"));
+    }
+    let has_vos_start_code = mpeg4_find_start_code(data, |code| {
+        code == MPEG4_VISUAL_OBJECT_SEQUENCE_START_CODE
+    })
+    .is_some();
+    let has_vol_start_code = mpeg4_find_start_code(data, |code| {
+        (MPEG4_VOL_START_CODE_FIRST..=MPEG4_VOL_START_CODE_LAST).contains(&code)
+    })
+    .is_some();
+    if !has_vos_start_code && !has_vol_start_code {
+        return Err(MediaCodecError::corrupted(
+            "MPEG-4 decoder-specific information has neither a VOS (00 00 01 B0) nor a VOL (00 00 01 20..2F) \
+             start code",
+        ));
+    }
+    let size = if has_vol_start_code {
+        let vol = parse_mpeg4_vol(data)?;
+        Size::new(vol.width, vol.height)
+    } else {
+        Size::new(0, 0)
+    };
+    Ok(VideoConfig {
+        codec: VideoCodec::Mpeg4,
+        mime: MIME_MPEG4,
+        coded_size: size,
+        display_size: size,
+        csd: vec![data.to_vec()],
+        nal_unit_length_size: 0,
+        reorder_frames: 0,
+        color_metadata: ColorMetadata::default(),
+    })
+}
+
+/// Alias of [`mpeg4_configuration_from_codec_private`] matching the `parse_*_configuration` naming used by the
+/// other codecs.
+pub fn parse_mpeg4_configuration(data: &[u8]) -> Result<VideoConfig> {
+    mpeg4_configuration_from_codec_private(data)
+}
+
+/// Convenience: extracts the `DecoderSpecificInfo` from an `esds` box payload (or bare `ES_Descriptor`) and builds
+/// the MPEG-4 `VideoConfig` from it. The resulting `csd-0` is the extracted decoder-specific sequence, never the
+/// whole `esds` box.
+pub fn mpeg4_configuration_from_esds(esds: &[u8]) -> Result<VideoConfig> {
+    let decoder_specific_info = parse_esds_decoder_specific_info(esds)?;
+    mpeg4_configuration_from_codec_private(&decoder_specific_info)
+}
+
+/// Parses the configuration known before the first frame. VP8, VP9 and H.263 require a keyframe/intra picture and
+/// therefore return `NotImplemented` here; use [`vp8_configuration_from_keyframe`],
+/// [`vp9_configuration_from_keyframe`] or [`h263_configuration_from_picture_header`] instead. MPEG-4 Part 2 accepts
+/// its ESDS `DecoderSpecificInfo` bytes.
 pub fn parse_video_configuration(codec: VideoCodec, initialization_data: &[u8]) -> Result<VideoConfig> {
     match codec {
         VideoCodec::H264 => parse_h264_configuration(initialization_data),
@@ -1414,11 +2052,15 @@ pub fn parse_video_configuration(codec: VideoCodec, initialization_data: &[u8]) 
             "VP8 MediaCodec decoder is configured lazily from its first keyframe",
         )),
         VideoCodec::Av1 => parse_av1_configuration(initialization_data),
+        VideoCodec::H263 => Err(MediaCodecError::not_implemented(
+            "H.263 MediaCodec decoder is configured lazily from its first intra picture and has no CSD",
+        )),
+        VideoCodec::Mpeg4 => mpeg4_configuration_from_codec_private(initialization_data),
     }
 }
 
-/// Splits one access unit into NAL units for separate queueing (needed by some MediaTek decoders). VP8, VP9 and AV1
-/// are returned as a single unit.
+/// Splits one access unit into NAL units for separate queueing (needed by some MediaTek decoders). VP8, VP9, AV1,
+/// H.263 and MPEG-4 Part 2 are byte streams, not NAL streams, and are returned as a single unit unchanged.
 pub fn frame_nal_units(codec: VideoCodec, data: &[u8], nal_unit_length_size: u8) -> Result<Vec<&[u8]>> {
     if data.is_empty() {
         return Err(MediaCodecError::corrupted("A coded frame has no data"));
@@ -1444,7 +2086,7 @@ pub fn frame_nal_units(codec: VideoCodec, data: &[u8], nal_unit_length_size: u8)
             Ok(units)
         }
         VideoCodec::Vp9 => Ok(vec![data]),
-        VideoCodec::Vp8 | VideoCodec::Av1 => Ok(vec![data]),
+        VideoCodec::Vp8 | VideoCodec::Av1 | VideoCodec::H263 | VideoCodec::Mpeg4 => Ok(vec![data]),
     }
 }
 
@@ -1457,6 +2099,7 @@ pub fn nal_unit_is_parameter_set(codec: VideoCodec, nal_unit: &[u8]) -> bool {
         VideoCodec::H265 => nal_unit.len() >= 2 && matches!((first >> 1) & 0x3F, 32..=34),
         VideoCodec::Vp9 => false,
         VideoCodec::Vp8 | VideoCodec::Av1 => false,
+        VideoCodec::H263 | VideoCodec::Mpeg4 => false,
     }
 }
 
@@ -1900,5 +2543,732 @@ mod tests {
         assert!(nal_unit_is_parameter_set(VideoCodec::H265, &[32 << 1, 1]));
         assert!(nal_unit_is_parameter_set(VideoCodec::H265, &[34 << 1, 1]));
         assert!(!nal_unit_is_parameter_set(VideoCodec::H265, &[19 << 1, 1]));
+    }
+
+    struct TestBitWriter {
+        bytes: Vec<u8>,
+        bit_count: usize,
+    }
+
+    impl TestBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit_count: 0,
+            }
+        }
+
+        fn write_bits(&mut self, value: u32, count: usize) {
+            assert!(count <= 32);
+            for shift in (0..count).rev() {
+                if self.bit_count.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                let bit = ((value >> shift) & 1) as u8;
+                let last = self.bytes.len() - 1;
+                self.bytes[last] = (self.bytes[last] << 1) | bit;
+                self.bit_count += 1;
+            }
+        }
+    }
+
+    // H.263 baseline picture header: PSC (22 bits), TR (8), PTYPE (13), then PQUANT/CPM/PEI and a payload
+    // stand-in. Format codes: 1 = SQCIF, 2 = QCIF, 3 = CIF, 4 = 4CIF, 5 = 16CIF.
+    fn h263_baseline_header(format: u8, inter: bool, pb_frame: bool) -> Vec<u8> {
+        let mut writer = TestBitWriter::new();
+        writer.write_bits(0x20, 22); // PSC
+        writer.write_bits(0x2A, 8); // TR
+        writer.write_bits(1, 1); // PTYPE marker
+        writer.write_bits(0, 1); // H.263 id
+        writer.write_bits(0, 1); // split screen
+        writer.write_bits(0, 1); // camera
+        writer.write_bits(0, 1); // freeze picture release
+        writer.write_bits(u32::from(format), 3);
+        writer.write_bits(u32::from(inter), 1);
+        writer.write_bits(0, 1); // long motion vectors
+        writer.write_bits(0, 1); // syntax-based arithmetic coding
+        writer.write_bits(0, 1); // advanced prediction
+        writer.write_bits(u32::from(pb_frame), 1);
+        writer.write_bits(5, 5); // PQUANT
+        writer.write_bits(0, 1); // CPM
+        writer.write_bits(0, 1); // PEI
+        writer.write_bits(0, 16); // payload stand-in
+        writer.bytes
+    }
+
+    // H.263+ picture header with PLUSPTYPE. With UFEP=1 OPPTYPE is present; source format 6 carries CPFMT.
+    fn h263_plus_header(
+        ufep: u8,
+        opptype_format: u8,
+        mpptype_picture_type: u8,
+        custom_size: Option<(u32, u32)>,
+        aspect: u8,
+    ) -> Vec<u8> {
+        let mut writer = TestBitWriter::new();
+        writer.write_bits(0x20, 22);
+        writer.write_bits(0, 8);
+        writer.write_bits(1, 1);
+        writer.write_bits(0, 1);
+        writer.write_bits(0, 1);
+        writer.write_bits(0, 1);
+        writer.write_bits(0, 1);
+        writer.write_bits(6, 3); // extended PTYPE (PLUSPTYPE)
+        writer.write_bits(u32::from(ufep), 3);
+        if ufep == 1 {
+            writer.write_bits(u32::from(opptype_format), 3);
+            for _ in 0..11 {
+                writer.write_bits(0, 1); // optional H.263+ mode flags
+            }
+            writer.write_bits(1, 1); // OPPTYPE marker
+            writer.write_bits(0, 3); // reserved
+        }
+        writer.write_bits(u32::from(mpptype_picture_type), 3);
+        writer.write_bits(0, 2); // reserved
+        writer.write_bits(0, 1); // no_rounding
+        writer.write_bits(0, 4); // reserved
+        if ufep == 1 && opptype_format == 6 {
+            let (width, height) = custom_size.expect("custom size");
+            writer.write_bits(u32::from(aspect), 4);
+            writer.write_bits(width / 4 - 1, 9);
+            writer.write_bits(1, 1); // marker
+            writer.write_bits(height / 4, 9);
+            if aspect == 15 {
+                writer.write_bits(1, 8); // par_width
+                writer.write_bits(1, 8); // par_height
+            }
+        }
+        writer.write_bits(5, 5); // PQUANT
+        writer.write_bits(0, 16); // payload stand-in
+        writer.bytes
+    }
+
+    #[test]
+    fn h263_baseline_source_format_bits_give_the_picture_size() {
+        let expected = [
+            (1u8, H263SourceFormat::Sqcif, 128u32, 96u32),
+            (2, H263SourceFormat::Qcif, 176, 144),
+            (3, H263SourceFormat::Cif, 352, 288),
+            (4, H263SourceFormat::Cif4, 704, 576),
+            (5, H263SourceFormat::Cif16, 1408, 1152),
+        ];
+        for (code, format, width, height) in expected {
+            let picture = h263_baseline_header(code, false, false);
+            assert_eq!(format.size(), Some(Size::new(width, height)));
+            assert!(h263_starts_with_picture_start_code(&picture));
+            assert_eq!(&picture[..3], &[0x00, 0x00, 0x80], "22-bit PSC 0x20 lives in 00 00 8x");
+            let header = h263_picture_header(&picture).expect("baseline header");
+            assert_eq!(header.picture_type, H263PictureType::Intra);
+            assert_eq!(header.source_format, format);
+            assert_eq!(header.size, Size::new(width, height));
+            assert_eq!(header.temporal_reference, 0x2A);
+            assert!(!header.plus_ptype);
+            assert!(!header.custom_picture_format);
+
+            let config = h263_configuration_from_picture_header(&picture).expect("H.263 config");
+            assert_eq!(config.codec, VideoCodec::H263);
+            assert_eq!(config.mime, MIME_H263);
+            assert_eq!(config.mime, "video/3gpp");
+            assert_eq!(config.coded_size, Size::new(width, height));
+            assert_eq!(config.display_size, Size::new(width, height));
+            assert!(config.csd.is_empty(), "H.263 has no decoder-specific data");
+            assert_eq!(config.nal_unit_length_size, 0);
+            assert_eq!(config.reorder_frames, 0);
+        }
+    }
+
+    #[test]
+    fn h263_short_header_rejects_bad_psc_truncation_inter_and_pb() {
+        let qcif = h263_baseline_header(2, false, false);
+        // Bad PSC: neither 00 00 8x nor the 22-bit value 0x20.
+        for bad in [
+            Vec::new(),
+            vec![0x00, 0x00],
+            vec![0x00, 0x00, 0x40, 0, 0, 0, 0, 0, 0],
+            vec![0x00, 0x00, 0x00, 0x01, 0x20, 0, 0, 0, 0],
+            vec![0x61, 0x00, 0x00, 0, 0, 0, 0, 0, 0],
+        ] {
+            assert!(!h263_starts_with_picture_start_code(&bad));
+            assert_eq!(
+                h263_picture_header(&bad).unwrap_err().category(),
+                ErrorCategory::Corrupted,
+                "bad start code must be rejected: {bad:02X?}"
+            );
+            assert_eq!(
+                h263_configuration_from_picture_header(&bad).unwrap_err().category(),
+                ErrorCategory::Corrupted
+            );
+        }
+        assert!(!h263_starts_with_picture_start_code(&qcif[..2]));
+        assert!(h263_starts_with_picture_start_code(&qcif[..3]));
+
+        // The 13 PTYPE bits end at bit 43 (6 bytes); every shorter prefix is truncated.
+        for end in 0..6 {
+            let error = h263_picture_header(&qcif[..end]).unwrap_err();
+            assert_eq!(error.category(), ErrorCategory::Corrupted, "prefix length {end}");
+        }
+        assert!(h263_picture_header(&qcif[..6]).is_ok());
+
+        // Inter (P) pictures cannot configure a lazy decoder.
+        let inter = h263_baseline_header(2, true, false);
+        assert_eq!(h263_picture_header(&inter).unwrap().picture_type, H263PictureType::Inter);
+        assert_eq!(
+            h263_configuration_from_picture_header(&inter).unwrap_err().category(),
+            ErrorCategory::NeedsResubmission
+        );
+
+        // PB-frames are not part of the supported baseline I/P path.
+        let pb_frame = h263_baseline_header(2, false, true);
+        assert_eq!(h263_picture_header(&pb_frame).unwrap_err().category(), ErrorCategory::NotImplemented);
+        assert_eq!(
+            h263_configuration_from_picture_header(&pb_frame).unwrap_err().category(),
+            ErrorCategory::NotImplemented
+        );
+
+        // Source format code 0 is forbidden, 6/7 would be H.263+ (their third byte is identical, so this only
+        // checks the baseline helper's rejection of format 0).
+        let forbidden = h263_baseline_header(0, false, false);
+        assert_eq!(h263_picture_header(&forbidden).unwrap_err().category(), ErrorCategory::Corrupted);
+
+        // Clearing the PTYPE marker bit (bit 30 overall: byte 3, bit mask 0x02) is rejected.
+        let mut bad_marker = qcif.clone();
+        bad_marker[3] &= !0x02;
+        assert_eq!(h263_picture_header(&bad_marker).unwrap_err().category(), ErrorCategory::Corrupted);
+    }
+
+    #[test]
+    fn h263_plus_custom_picture_format_and_standard_formats_are_parsed() {
+        let custom = h263_plus_header(1, 6, 0, Some((640, 480)), 1);
+        let header = h263_picture_header(&custom).expect("H.263+ custom header");
+        assert!(header.plus_ptype);
+        assert!(header.custom_picture_format);
+        assert_eq!(header.source_format, H263SourceFormat::Custom);
+        assert_eq!(header.size, Size::new(640, 480));
+        assert_eq!(header.picture_type, H263PictureType::Intra);
+        let config = h263_configuration_from_picture_header(&custom).expect("custom H.263 config");
+        assert_eq!(config.coded_size, Size::new(640, 480));
+        assert_eq!(config.display_size, Size::new(640, 480));
+        assert!(config.csd.is_empty());
+
+        // Extended pixel aspect ratio (aspect_ratio_info == 15) adds par_width/par_height after the height.
+        let extended_aspect = h263_plus_header(1, 6, 0, Some((320, 240)), 15);
+        assert_eq!(h263_picture_header(&extended_aspect).unwrap().size, Size::new(320, 240));
+
+        // PLUSPTYPE can also repeat a fixed source format instead of using CPFMT.
+        let plus_cif = h263_plus_header(1, 3, 0, None, 0);
+        let header = h263_picture_header(&plus_cif).expect("H.263+ CIF header");
+        assert!(header.plus_ptype);
+        assert!(!header.custom_picture_format);
+        assert_eq!(header.source_format, H263SourceFormat::Cif);
+        assert_eq!(header.size, Size::new(352, 288));
+
+        // The CPFMT bits need bit 91, i.e. 12 bytes from the start of the picture.
+        for end in 0..12 {
+            assert_eq!(
+                h263_picture_header(&custom[..end]).unwrap_err().category(),
+                ErrorCategory::Corrupted,
+                "custom header prefix length {end}"
+            );
+        }
+        assert!(h263_picture_header(&custom[..12]).is_ok());
+    }
+
+    #[test]
+    fn h263_plus_rejects_unsupported_picture_types_and_reserved_ufep() {
+        // Improved PB-frame (MPPTYPE 010) and B-picture (011) are not supported.
+        for picture_type in [2u8, 3] {
+            let picture = h263_plus_header(1, 3, picture_type, None, 0);
+            assert_eq!(
+                h263_picture_header(&picture).unwrap_err().category(),
+                ErrorCategory::NotImplemented,
+                "MPPTYPE picture type {picture_type}"
+            );
+        }
+        // Inter picture with UFEP=1 is still a non-intra picture for lazy configuration.
+        let inter = h263_plus_header(1, 3, 1, None, 0);
+        assert_eq!(h263_picture_header(&inter).unwrap().picture_type, H263PictureType::Inter);
+        assert_eq!(
+            h263_configuration_from_picture_header(&inter).unwrap_err().category(),
+            ErrorCategory::NeedsResubmission
+        );
+        // UFEP=0 intra repeats no OPPTYPE and therefore carries no picture size on the first picture.
+        let no_opptype = h263_plus_header(0, 0, 0, None, 0);
+        assert_eq!(h263_picture_header(&no_opptype).unwrap_err().category(), ErrorCategory::NotImplemented);
+        // UFEP=0 inter is still recognizably a non-intra picture.
+        let no_opptype_inter = h263_plus_header(0, 0, 1, None, 0);
+        assert_eq!(
+            h263_picture_header(&no_opptype_inter).unwrap_err().category(),
+            ErrorCategory::NeedsResubmission
+        );
+        // UFEP values other than 0 and 1 are reserved.
+        let reserved_ufep = h263_plus_header(2, 0, 0, None, 0);
+        assert_eq!(h263_picture_header(&reserved_ufep).unwrap_err().category(), ErrorCategory::Corrupted);
+        // A custom format with zero height is corrupted.
+        let zero_height = h263_plus_header(1, 6, 0, Some((320, 0)), 1);
+        assert_eq!(h263_picture_header(&zero_height).unwrap_err().category(), ErrorCategory::Corrupted);
+        // A reserved OPPTYPE source format (7) is rejected.
+        let reserved_format = h263_plus_header(1, 7, 0, None, 0);
+        assert_eq!(h263_picture_header(&reserved_format).unwrap_err().category(), ErrorCategory::Corrupted);
+    }
+
+    #[test]
+    fn h263_access_units_pass_through_unchanged_and_have_no_in_band_csd() {
+        let picture = h263_baseline_header(3, false, false);
+        let units = frame_nal_units(VideoCodec::H263, &picture, 0).expect("single access unit");
+        assert_eq!(units, vec![&picture[..]]);
+        assert!(!nal_unit_is_parameter_set(VideoCodec::H263, &picture));
+        assert!(!nal_unit_is_parameter_set(VideoCodec::H263, &[0, 0, 0x80]));
+        assert_eq!(
+            parse_video_configuration(VideoCodec::H263, &[]).unwrap_err().category(),
+            ErrorCategory::NotImplemented
+        );
+        assert_eq!(
+            parse_video_configuration(VideoCodec::H263, &picture).unwrap_err().category(),
+            ErrorCategory::NotImplemented
+        );
+        assert_eq!(VideoCodec::H263.mime(), MIME_H263);
+        assert!(frame_nal_units(VideoCodec::H263, &[], 0).is_err());
+    }
+
+    fn mpeg4_vol_payload_ex(width: u32, height: u32, with_vbv: bool, fixed_vop_rate: bool, shape: u8) -> Vec<u8> {
+        let mut writer = TestBitWriter::new();
+        writer.write_bits(0, 1); // random_accessible_vol
+        writer.write_bits(1, 8); // video_object_type_indication (Simple)
+        writer.write_bits(1, 1); // is_object_layer_identifier
+        writer.write_bits(1, 4); // video_object_layer_verid
+        writer.write_bits(0, 3); // video_object_layer_priority
+        writer.write_bits(1, 4); // aspect_ratio_info = square
+        writer.write_bits(u32::from(with_vbv), 1); // vol_control_parameters
+        if with_vbv {
+            writer.write_bits(1, 2); // chroma_format = 4:2:0
+            writer.write_bits(0, 1); // low_delay
+            writer.write_bits(1, 1); // vbv_parameters
+            writer.write_bits(0x1234, 15);
+            writer.write_bits(1, 1); // marker
+            writer.write_bits(0x2345, 15);
+            writer.write_bits(1, 1); // marker
+            writer.write_bits(0x3456, 15);
+            writer.write_bits(1, 1); // marker
+            writer.write_bits(5, 3); // latter_half_vbv_buffer_size
+            writer.write_bits(0x456, 11); // first_half_vbv_occupancy
+            writer.write_bits(1, 1); // marker
+            writer.write_bits(0x5678, 15); // latter_half_vbv_occupancy
+            writer.write_bits(1, 1); // marker
+        }
+        writer.write_bits(u32::from(shape), 2);
+        if shape != 0 {
+            writer.write_bits(0, 16);
+            return writer.bytes;
+        }
+        writer.write_bits(1, 1); // marker before vop_time_increment_resolution
+        writer.write_bits(1000, 16);
+        writer.write_bits(1, 1); // marker before fixed_vop_rate
+        writer.write_bits(u32::from(fixed_vop_rate), 1);
+        if fixed_vop_rate {
+            writer.write_bits(500, 10); // ceil(log2(1000)) = 10 bits
+        }
+        writer.write_bits(1, 1); // marker before video_object_layer_width
+        writer.write_bits(width, 13);
+        writer.write_bits(1, 1); // marker before video_object_layer_height
+        writer.write_bits(height, 13);
+        writer.write_bits(1, 1); // marker after video_object_layer_height
+        writer.write_bits(0, 16); // trailing VOL payload stand-in
+        writer.bytes
+    }
+
+    fn mpeg4_vol_payload(width: u32, height: u32) -> Vec<u8> {
+        mpeg4_vol_payload_ex(width, height, false, false, 0)
+    }
+
+    fn mpeg4_vol_header_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut result = vec![0x00, 0x00, 0x01, 0x20];
+        result.extend_from_slice(&mpeg4_vol_payload(width, height));
+        result
+    }
+
+    fn mpeg4_dsi(width: u32, height: u32) -> Vec<u8> {
+        // VOS (00 00 01 B0 + profile_and_level_indication 0x01) followed by a VOL start code and VOL header.
+        let mut result = vec![0x00, 0x00, 0x01, 0xB0, 0x01];
+        result.extend_from_slice(&mpeg4_vol_header_bytes(width, height));
+        result
+    }
+
+    #[test]
+    fn mpeg4_vol_parser_reads_dimensions_and_timing_fields() {
+        let vol = mpeg4_vol_header_bytes(640, 480);
+        let header = parse_mpeg4_vol(&vol).expect("rectangular VOL");
+        assert_eq!(header.width, 640);
+        assert_eq!(header.height, 480);
+        assert_eq!(header.video_object_type_indication, 1);
+        assert_eq!(header.video_object_layer_verid, 1);
+        assert_eq!(header.aspect_ratio_info, 1);
+        assert_eq!(header.vop_time_increment_resolution, 1000);
+        assert!(!header.fixed_vop_rate);
+
+        // A DSI is scanned for its VOL start code; VOS and VOS profile bytes in front are skipped.
+        let dsi = mpeg4_dsi(640, 480);
+        assert_eq!(parse_mpeg4_vol(&dsi).unwrap(), header);
+
+        // vol_control_parameters + vbv_parameters and a fixed VOP rate (10 bits for resolution 1000).
+        let mut vbv_vol = vec![0x00, 0x00, 0x01, 0x21];
+        vbv_vol.extend_from_slice(&mpeg4_vol_payload_ex(720, 576, true, true, 0));
+        let header = parse_mpeg4_vol(&vbv_vol).expect("VOL with VBV parameters and fixed VOP rate");
+        assert_eq!(header.width, 720);
+        assert_eq!(header.height, 576);
+        assert!(header.fixed_vop_rate);
+        assert_eq!(header.vop_time_increment_resolution, 1000);
+
+        // A DSI with only a VOS start code has no VOL dimensions.
+        let vos_only = [0x00, 0x00, 0x01, 0xB0, 0x01];
+        assert_eq!(
+            parse_mpeg4_vol(&vos_only).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+    }
+
+    #[test]
+    fn mpeg4_configuration_keeps_dsi_as_csd_zero_and_reports_vol_size() {
+        let dsi = mpeg4_dsi(640, 480);
+        let config = mpeg4_configuration_from_codec_private(&dsi).expect("MPEG-4 config");
+        assert_eq!(config.codec, VideoCodec::Mpeg4);
+        assert_eq!(config.mime, MIME_MPEG4);
+        assert_eq!(config.mime, "video/mp4v-es");
+        assert_eq!(config.csd.len(), 1);
+        assert_eq!(config.csd[0], dsi, "csd-0 is the decoder-specific info verbatim");
+        assert_eq!(config.coded_size, Size::new(640, 480));
+        assert_eq!(config.display_size, Size::new(640, 480));
+        assert_eq!(config.nal_unit_length_size, 0);
+        assert_eq!(config.reorder_frames, 0);
+        assert_eq!(parse_mpeg4_configuration(&dsi).unwrap().csd[0], dsi);
+        assert_eq!(parse_video_configuration(VideoCodec::Mpeg4, &dsi).unwrap().coded_size, Size::new(640, 480));
+
+        // A bare VOL header without VOS is accepted too.
+        let vol_only = mpeg4_vol_header_bytes(352, 288);
+        let config = mpeg4_configuration_from_codec_private(&vol_only).expect("bare VOL");
+        assert_eq!(config.coded_size, Size::new(352, 288));
+        assert_eq!(config.csd[0], vol_only);
+
+        // VOS without a VOL is accepted with unknown size (0x0), like the AV1 path; csd-0 is still the DSI.
+        let vos_only = [0x00, 0x00, 0x01, 0xB0, 0x01];
+        let config = mpeg4_configuration_from_codec_private(&vos_only).expect("VOS-only DSI");
+        assert_eq!(config.coded_size, Size::new(0, 0));
+        assert_eq!(config.display_size, Size::new(0, 0));
+        assert_eq!(config.csd[0], vos_only);
+    }
+
+    #[test]
+    fn mpeg4_configuration_rejects_bad_start_codes_truncated_and_non_rectangular_vol() {
+        for bad in [
+            Vec::new(),
+            vec![0x11, 0x22, 0x33, 0x44],
+            vec![0x00, 0x00, 0x00, 0x01, 0x20, 0x00, 0x00, 0x00, 0x00],
+            vec![0x00, 0x00, 0x01, 0xB6, 0x00, 0x00, 0x00, 0x00],
+        ] {
+            assert_eq!(
+                mpeg4_configuration_from_codec_private(&bad).unwrap_err().category(),
+                ErrorCategory::Corrupted
+            );
+            assert_eq!(
+                parse_video_configuration(VideoCodec::Mpeg4, &bad).unwrap_err().category(),
+                ErrorCategory::Corrupted
+            );
+        }
+
+        let dsi = mpeg4_dsi(640, 480);
+        // VOS is 5 bytes, the VOL start code 4 bytes and the parsed VOL fields 9 bytes: cuts inside the VOL
+        // fields are truncated rather than VOS-only.
+        for end in [10usize, 12, 15, 17] {
+            assert_eq!(
+                mpeg4_configuration_from_codec_private(&dsi[..end]).unwrap_err().category(),
+                ErrorCategory::Corrupted,
+                "DSI prefix length {end}"
+            );
+        }
+        assert!(mpeg4_configuration_from_codec_private(&dsi[..18]).is_ok());
+
+        // Clear the marker bit before vop_time_increment_resolution (payload byte 3, MSB; DSI offset 9).
+        let mut bad_marker = dsi.clone();
+        assert_eq!(bad_marker[9 + 3] & 0x80, 0x80);
+        bad_marker[9 + 3] &= 0x7F;
+        assert_eq!(
+            parse_mpeg4_vol(&bad_marker).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+
+        // Zero width/height in the VOL is rejected.
+        let mut zero_width = vec![0x00, 0x00, 0x01, 0x20];
+        zero_width.extend_from_slice(&mpeg4_vol_payload(0, 480));
+        assert_eq!(parse_mpeg4_vol(&zero_width).unwrap_err().category(), ErrorCategory::Corrupted);
+        let mut zero_height = vec![0x00, 0x00, 0x01, 0x20];
+        zero_height.extend_from_slice(&mpeg4_vol_payload(640, 0));
+        assert_eq!(parse_mpeg4_vol(&zero_height).unwrap_err().category(), ErrorCategory::Corrupted);
+
+        // Non-rectangular shapes (e.g. binary-only, code 2) are not interpreted.
+        let mut non_rectangular = vec![0x00, 0x00, 0x01, 0x20];
+        non_rectangular.extend_from_slice(&mpeg4_vol_payload_ex(640, 480, false, false, 2));
+        assert_eq!(
+            parse_mpeg4_vol(&non_rectangular).unwrap_err().category(),
+            ErrorCategory::NotImplemented
+        );
+    }
+
+    #[test]
+    fn mpeg4_vop_access_units_pass_through_and_vol_is_not_a_parameter_set() {
+        let vop = [0x00, 0x00, 0x01, 0xB6, 0x5A, 0x11, 0x22, 0x33];
+        let units = frame_nal_units(VideoCodec::Mpeg4, &vop, 0).expect("single VOP access unit");
+        assert_eq!(units, vec![&vop[..]]);
+        let vol = mpeg4_vol_header_bytes(640, 480);
+        assert!(!nal_unit_is_parameter_set(VideoCodec::Mpeg4, &vop));
+        assert!(!nal_unit_is_parameter_set(VideoCodec::Mpeg4, &vol));
+        assert_eq!(VideoCodec::Mpeg4.mime(), MIME_MPEG4);
+        assert!(frame_nal_units(VideoCodec::Mpeg4, &[], 0).is_err());
+    }
+
+    // --- ESDS descriptor tests ---------------------------------------------------------------------------------
+
+    fn mpeg4_descriptor(tag: u8, payload: &[u8]) -> Vec<u8> {
+        // Minimal base-128 encoding of the expandable size: most significant 7-bit group first, the continuation
+        // bit set on every byte but the last.
+        let mut length_bytes = vec![(payload.len() & 0x7F) as u8];
+        let mut remaining = payload.len() >> 7;
+        while remaining > 0 {
+            length_bytes.push(((remaining & 0x7F) as u8) | 0x80);
+            remaining >>= 7;
+        }
+        length_bytes.reverse();
+        let mut result = vec![tag];
+        result.extend_from_slice(&length_bytes);
+        result.extend_from_slice(payload);
+        result
+    }
+
+    fn mpeg4_descriptor_fixed_length(tag: u8, payload: &[u8], length_bytes: usize) -> Vec<u8> {
+        assert!((1..=4).contains(&length_bytes));
+        let mut size = payload.len();
+        let mut encoded = vec![0u8; length_bytes];
+        for index in (0..length_bytes).rev() {
+            encoded[index] = (size & 0x7F) as u8;
+            if index + 1 < length_bytes {
+                encoded[index] |= 0x80;
+            }
+            size >>= 7;
+        }
+        assert_eq!(size, 0, "payload does not fit into {length_bytes} length bytes");
+        let mut result = vec![tag];
+        result.extend_from_slice(&encoded);
+        result.extend_from_slice(payload);
+        result
+    }
+
+    fn mpeg4_decoder_config_payload(dsi: &[u8]) -> Vec<u8> {
+        // objectTypeIndication (0x20 = MPEG-4 Visual), streamType (0x11), bufferSizeDB (3), max/avg bitrate (4+4).
+        let mut payload = vec![0x20, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        payload.extend_from_slice(&mpeg4_descriptor(0x05, dsi));
+        payload
+    }
+
+    fn mpeg4_es_descriptor_payload(dsi: &[u8]) -> Vec<u8> {
+        let mut payload = vec![0x00, 0x01, 0x00]; // ES_ID, no stream flags
+        payload.extend_from_slice(&mpeg4_descriptor(0x04, &mpeg4_decoder_config_payload(dsi)));
+        payload.extend_from_slice(&mpeg4_descriptor(0x06, &[0x02])); // SLConfigDescriptor
+        payload
+    }
+
+    fn mpeg4_esds_full_box(dsi: &[u8]) -> Vec<u8> {
+        let mut result = vec![0x00, 0x00, 0x00, 0x00]; // FullBox version/flags
+        result.extend_from_slice(&mpeg4_descriptor(0x03, &mpeg4_es_descriptor_payload(dsi)));
+        result
+    }
+
+    #[test]
+    fn esds_extracts_decoder_specific_info_not_the_box() {
+        let dsi = mpeg4_dsi(640, 480);
+        let full_box = mpeg4_esds_full_box(&dsi);
+        let extracted = parse_esds_decoder_specific_info(&full_box).expect("ESDS FullBox");
+        assert_eq!(extracted, dsi);
+        assert_ne!(extracted, full_box);
+
+        // A bare ES_Descriptor (starting with tag 0x03, no FullBox header) is accepted as well.
+        let bare_es = mpeg4_descriptor(0x03, &mpeg4_es_descriptor_payload(&dsi));
+        assert_eq!(parse_esds_decoder_specific_info(&bare_es).expect("bare ES_Descriptor"), dsi);
+
+        // The complete ISO-BMFF box (size + "esds" + FullBox payload) is accepted too.
+        let mut whole_box = Vec::new();
+        whole_box.extend_from_slice(&((8 + full_box.len()) as u32).to_be_bytes());
+        whole_box.extend_from_slice(b"esds");
+        whole_box.extend_from_slice(&full_box);
+        assert_eq!(parse_esds_decoder_specific_info(&whole_box).expect("whole esds box"), dsi);
+
+        let config = mpeg4_configuration_from_esds(&full_box).expect("MPEG-4 config from ESDS");
+        assert_eq!(config.csd.len(), 1);
+        assert_eq!(config.csd[0], dsi, "csd-0 must be only the DecoderSpecificInfo bytes");
+        assert_ne!(config.csd[0], full_box);
+        assert_eq!(config.coded_size, Size::new(640, 480));
+        assert_eq!(config.display_size, Size::new(640, 480));
+        assert_eq!(config.mime, MIME_MPEG4);
+    }
+
+    #[test]
+    fn esds_handles_long_lengths_optional_es_fields_and_multiple_descriptor_tags() {
+        // Optional ES_Descriptor fields: streamDependenceFlag, URL_Flag (URLlength + URLstring), OCRstreamFlag.
+        let dsi = mpeg4_dsi(640, 480);
+        let mut es_payload = vec![0x00, 0x01, 0xE0];
+        es_payload.extend_from_slice(&[0x00, 0x02]); // dependsOn_ES_ID
+        es_payload.push(2);
+        es_payload.extend_from_slice(b"hi"); // URLstring
+        es_payload.extend_from_slice(&[0x00, 0x03]); // OCR_ES_ID
+        // An unknown descriptor before DecoderConfigDescriptor and SLConfig after it.
+        es_payload.extend_from_slice(&mpeg4_descriptor(0x0A, &[0xDE, 0xAD]));
+        es_payload.extend_from_slice(&mpeg4_descriptor(0x04, &mpeg4_decoder_config_payload(&dsi)));
+        es_payload.extend_from_slice(&mpeg4_descriptor(0x06, &[0x02]));
+        let mut esds = vec![0x00, 0x00, 0x00, 0x00];
+        esds.extend_from_slice(&mpeg4_descriptor(0x03, &es_payload));
+        assert_eq!(parse_esds_decoder_specific_info(&esds).expect("ES optional fields"), dsi);
+
+        // Non-minimal 4-byte lengths on all three nested descriptors (as some muxers write them).
+        let mut decoder_config = mpeg4_decoder_config_payload(&dsi);
+        decoder_config.extend_from_slice(&mpeg4_descriptor(0x14, &[0x01])); // profileLevelIndicationIndexDescriptor
+        let mut es_payload = vec![0x00, 0x01, 0x00];
+        es_payload.extend_from_slice(&mpeg4_descriptor_fixed_length(0x04, &decoder_config, 4));
+        let mut esds = vec![0x00, 0x00, 0x00, 0x00];
+        esds.extend_from_slice(&mpeg4_descriptor_fixed_length(0x03, &es_payload, 4));
+        assert_eq!(parse_esds_decoder_specific_info(&esds).expect("4-byte lengths"), dsi);
+
+        // A payload longer than 127 bytes needs a two-byte length; the minimal encoder emits 0x81 0x48 for 200.
+        let large_dsi = vec![0xA5u8; 200];
+        let large_config = mpeg4_decoder_config_payload(&large_dsi);
+        assert!(large_config.len() > 127);
+        let mut es_payload = vec![0x00, 0x01, 0x00];
+        es_payload.extend_from_slice(&mpeg4_descriptor(0x04, &large_config));
+        let mut esds = vec![0x00, 0x00, 0x00, 0x00];
+        esds.extend_from_slice(&mpeg4_descriptor(0x03, &es_payload));
+        assert_eq!(parse_esds_decoder_specific_info(&esds).expect("two-byte length"), large_dsi);
+        // 1-byte, 2-byte and 3-byte fixed encodings of the same short DSI are all accepted.
+        for length_bytes in 1..=3 {
+            let mut config_payload = vec![0x20, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            config_payload.extend_from_slice(&mpeg4_descriptor_fixed_length(0x05, &dsi, length_bytes));
+            let mut es_payload = vec![0x00, 0x01, 0x00];
+            es_payload.extend_from_slice(&mpeg4_descriptor(0x04, &config_payload));
+            let mut esds = vec![0, 0, 0, 0];
+            esds.extend_from_slice(&mpeg4_descriptor(0x03, &es_payload));
+            assert_eq!(parse_esds_decoder_specific_info(&esds).expect("fixed length"), dsi);
+        }
+    }
+
+    #[test]
+    fn esds_rejects_truncated_missing_and_malformed_descriptors() {
+        let dsi = mpeg4_dsi(640, 480);
+        let valid = mpeg4_esds_full_box(&dsi);
+
+        for bad in [
+            Vec::new(),
+            vec![0x00, 0x00, 0x00, 0x00],
+            vec![0x11, 0x22, 0x33, 0x44, 0x55],
+        ] {
+            assert_eq!(
+                parse_esds_decoder_specific_info(&bad).unwrap_err().category(),
+                ErrorCategory::Corrupted
+            );
+        }
+        // Unsupported FullBox version (the first byte is the version, followed by three flag bytes and tag 0x03).
+        let unsupported_version = [0x01, 0x00, 0x00, 0x00, 0x03, 0x80];
+        assert_eq!(
+            parse_esds_decoder_specific_info(&unsupported_version).unwrap_err().category(),
+            ErrorCategory::NotImplemented
+        );
+
+        // Every proper prefix of the valid FullBox is truncated somewhere inside the ES_Descriptor.
+        for end in 0..valid.len() {
+            assert!(
+                parse_esds_decoder_specific_info(&valid[..end]).is_err(),
+                "a truncated ESDS prefix ({end}) must be rejected"
+            );
+        }
+        assert_eq!(parse_esds_decoder_specific_info(&valid).unwrap(), dsi);
+
+        // ES_Descriptor with a DecoderConfigDescriptor that has no DecoderSpecificInfo (only SLConfig).
+        let mut no_dsi_config = vec![0x20, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        no_dsi_config.extend_from_slice(&mpeg4_descriptor(0x06, &[0x02]));
+        let mut es_payload = vec![0x00, 0x01, 0x00];
+        es_payload.extend_from_slice(&mpeg4_descriptor(0x04, &no_dsi_config));
+        let mut esds = vec![0, 0, 0, 0];
+        esds.extend_from_slice(&mpeg4_descriptor(0x03, &es_payload));
+        assert_eq!(
+            parse_esds_decoder_specific_info(&esds).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+
+        // ES_Descriptor without any DecoderConfigDescriptor.
+        let mut es_payload = vec![0x00, 0x01, 0x00];
+        es_payload.extend_from_slice(&mpeg4_descriptor(0x06, &[0x02]));
+        let mut esds = vec![0, 0, 0, 0];
+        esds.extend_from_slice(&mpeg4_descriptor(0x03, &es_payload));
+        assert_eq!(
+            parse_esds_decoder_specific_info(&esds).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+
+        // DecoderConfigDescriptor shorter than its 13 fixed bytes.
+        let mut es_payload = vec![0x00, 0x01, 0x00];
+        es_payload.extend_from_slice(&mpeg4_descriptor(0x04, &[0x20, 0x11, 0x00]));
+        let mut esds = vec![0, 0, 0, 0];
+        esds.extend_from_slice(&mpeg4_descriptor(0x03, &es_payload));
+        assert_eq!(
+            parse_esds_decoder_specific_info(&esds).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+
+        // Descriptor length using five bytes (four continuation bits) is not a valid expandable size.
+        let mut es_payload = vec![0x00, 0x01, 0x00];
+        es_payload.extend_from_slice(&[0x04, 0x81, 0x80, 0x80, 0x80, 0x00]);
+        let bad_length = [&[0x03u8, 0x80, 0x80, 0x80, 0x80, 0x00][..], &es_payload].concat();
+        assert_eq!(
+            parse_esds_decoder_specific_info(&bad_length).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+
+        // Empty DecoderSpecificInfo (tag 0x05 with length 0).
+        let mut config_payload = vec![0x20, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        config_payload.extend_from_slice(&[0x05, 0x00]);
+        let mut es_payload = vec![0x00, 0x01, 0x00];
+        es_payload.extend_from_slice(&mpeg4_descriptor(0x04, &config_payload));
+        let mut esds = vec![0, 0, 0, 0];
+        esds.extend_from_slice(&mpeg4_descriptor(0x03, &es_payload));
+        assert_eq!(
+            parse_esds_decoder_specific_info(&esds).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+
+        // A descriptor whose declared length exceeds the input is truncated.
+        let mut es_payload = vec![0x00, 0x01, 0x00];
+        es_payload.extend_from_slice(&mpeg4_descriptor(0x04, &[0x20, 0x11]));
+        es_payload.extend_from_slice(&[0x06, 0x05, 0x02]); // declares 5 bytes, only 1 present
+        let mut esds = vec![0, 0, 0, 0];
+        esds.extend_from_slice(&mpeg4_descriptor(0x03, &es_payload));
+        assert_eq!(
+            parse_esds_decoder_specific_info(&esds).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+    }
+
+    #[test]
+    fn new_video_mimes_and_host_availability_gates_are_wired() {
+        assert_eq!(MIME_H263, "video/3gpp");
+        assert_eq!(MIME_MPEG4, "video/mp4v-es");
+        assert_eq!(crate::MIME_H263, "video/3gpp");
+        assert_eq!(crate::MIME_MPEG4, "video/mp4v-es");
+        assert_eq!(VideoCodec::H263.mime(), MIME_H263);
+        assert_eq!(VideoCodec::Mpeg4.mime(), MIME_MPEG4);
+        assert_eq!(VideoCodec::H264.mime(), MIME_AVC);
+        assert_eq!(VideoCodec::H265.mime(), MIME_HEVC);
+        assert_eq!(VideoCodec::Vp8.mime(), MIME_VP8);
+        assert_eq!(VideoCodec::Vp9.mime(), MIME_VP9);
+        assert_eq!(VideoCodec::Av1.mime(), MIME_AV1);
+
+        // Host stubs have no MediaCodec: the shared availability gate returns false for the new MIME types
+        // (negative probes are not cached; this holds on repeated calls too).
+        for mime in [MIME_H263, MIME_MPEG4, "video/3gpp", "video/mp4v-es"] {
+            assert!(!crate::decoder_is_available(mime), "{mime} must be unavailable on a host");
+            assert!(!crate::decoder_is_available(mime), "negative probe must not be cached for {mime}");
+        }
     }
 }

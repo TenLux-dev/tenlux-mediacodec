@@ -1,5 +1,87 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **H.263 (`video/3gpp`)** — `VideoCodec::H263` and `MIME_H263 = "video/3gpp"`, re-exported from the crate root
+  together with the new helpers. **No codec-specific data**: `VideoConfig.csd` is empty and
+  `nal_unit_length_size` is 0. The decoder is configured **lazily from the first intra picture**, like VP8/VP9:
+  `VideoDecoder::new(VideoCodec::H263, &[])` succeeds without creating a codec; the first
+  `queue_frame` call parses the picture header and installs the configuration, then queues the access unit
+  unchanged (H.263 is a byte stream, not NAL units; `frame_nal_units(H263, ..)` returns one buffer).
+  `h263_starts_with_picture_start_code` checks the byte-aligned 22-bit PSC (value `0x20`, bytes `00 00 80..83`;
+  the 32-bit mask test is `word & 0xFFFFFC00 == 0x00008000`). `h263_picture_header` /
+  `h263_configuration_from_picture_header` parse:
+  - baseline `PTYPE` (marker bit, H.263 id, 3-bit source format): SQCIF 128x96, QCIF 176x144, CIF 352x288,
+    4CIF 704x576, 16CIF 1408x1152; picture coding type 0 = intra, 1 = inter;
+  - H.263+ `PLUSPTYPE` (`PTYPE` format 6/7) with `UFEP=1`: 18-bit `OPPTYPE`, 9-bit `MPPTYPE`, fixed source formats
+    and the custom picture format `CPFMT` (`width = (field+1)*4`, `height = field*4`, optional extended pixel
+    aspect ratio 8+8 bits);
+  - errors: bad/truncated PSC or header, bad marker bits, forbidden format 0 and reserved format/UFEP values are
+    `Corrupted`; an inter picture returns `NeedsResubmission` when used for lazy configuration; PB-frames,
+    improved PB-frames, B-pictures, EI/EP enhancement layers return `NotImplemented`; a `UFEP=0` intra header
+    (no `OPPTYPE`, so no size on the first picture) returns `NotImplemented`.
+  `coded_size == display_size` from the parsed source format/CPFMT, `reorder_frames = 0`. `parse_video_configuration`
+  for H.263 returns `NotImplemented` (there is no configuration record); `reconfigure` returns `Invalid` for the
+  lazy H.263 decoder. The keyframe flag passed to `queue_frame` comes from the container. Availability is
+  `decoder_is_available("video/3gpp")` (the shared positive-only cache).
+- **MPEG-4 Part 2 (`video/mp4v-es`)** — `VideoCodec::Mpeg4` and `MIME_MPEG4 = "video/mp4v-es"`, re-exported from the
+  crate root. `parse_esds_decoder_specific_info` extracts the `DecoderSpecificInfo` (tag `0x05`) from a complete
+  `esds` box, from an `esds` FullBox payload (4-byte version/flags, version 0, followed by an `ES_Descriptor` tag
+  `0x03`) or from a bare `ES_Descriptor`: ES optional fields (`streamDependenceFlag`, `URL_Flag`, `OCRstreamFlag`),
+  sibling descriptors and
+  multiple tags are skipped, descriptor lengths of 1–4 bytes are accepted, and the returned bytes are **only** the
+  DSI content (not the `esds` box or descriptor headers). Truncated lengths/descriptors, missing
+  `DecoderConfigDescriptor` (0x04) or `DecoderSpecificInfo` (0x05), empty DSI and >4-byte lengths are `Corrupted`.
+  `parse_mpeg4_vol` reads a rectangular VOL (`00 00 01 20..2F`): `video_object_type_indication`, `verid`,
+  `aspect_ratio_info`, `vop_time_increment_resolution`, `fixed_vop_rate`, width/height (13 bits each) and marker
+  bits, including `vol_control_parameters`/VBV and fixed-VOP-rate bit skipping. `mpeg4_configuration_from_codec_private`
+  / `parse_mpeg4_configuration` build a `VideoConfig` whose `csd-0` is the DSI bytes verbatim and whose
+  `coded_size`/`display_size` come from the VOL when present; a VOS-only (`00 00 01 B0`) DSI is accepted with 0x0
+  sizes (like the AV1 path). Input without a VOS/VOL start code, truncated or bad-marker VOLs and zero dimensions are
+  `Corrupted`; non-rectangular VOL shapes return `NotImplemented`. `mpeg4_configuration_from_esds` combines both
+  steps. `VideoDecoder::new(Mpeg4, dsi)` uses the CSD path (DSI queued as `csd-0` before the first frame); VOP
+  access units are queued whole (`frame_nal_units` passthrough, `nal_unit_is_parameter_set` false) with the
+  container's keyframe flag; `reconfigure` accepts new DSI bytes. Availability is `decoder_is_available("video/mp4v-es")`.
+- **Host tests** — 16 new tests (57 → **73 passed, 0 failed**): H.263 baseline SQCIF/QCIF/CIF/4CIF/16CIF, PSC
+  bytes/mask, bad PSC, truncation of baseline and custom/CPFMT headers, inter → `NeedsResubmission`, PB/improved
+  PB/B-pictures, reserved UFEP/format, zero custom height, H.263+ fixed format + custom 640x480 + extended aspect
+  ratio, passthrough/no-CSD; ESDS FullBox and bare ES descriptor, optional ES fields, unknown/multiple tags, 1/2/3/4-byte
+  lengths, payloads longer than 127 bytes, every truncated prefix, missing DSInfo/DecoderConfig, short
+  DecoderConfig, five-byte length, empty DSI; VOL 640x480/720x576 with VBV+fixed VOP rate, DSI-only-VOL, VOS-only
+  0x0, bad start codes, truncated VOL, bad marker, zero width/height, non-rectangular shape, VOP passthrough,
+  `csd-0` = DSI not the `esds` box, MIME/root re-exports and host availability gates (false, negatives not cached);
+  lazy `H263` host construction (valid intra → `NotImplemented` only at NDK creation, inter → `NeedsResubmission`,
+  bad PSC → `Corrupted`, `reconfigure` → `Invalid`) and `Mpeg4` valid DSI → `NotImplemented` at NDK creation with
+  invalid/empty DSI rejected first. Existing 57 AAC/Opus/FLAC/MP3/AMR/H264/H265/VP8/VP9/AV1 tests remain green.
+
+### Changed
+- **Docs / video tables** — module docs and README updated with a video codec table, H.263 and MPEG-4 Part 2
+  sections, honest limits and test count (73). `Cargo.toml` description mentions H.263/MPEG-4 Part 2; the version
+  stays **0.3.0-alpha.1** (already published; no version bump, no push/publication).
+
+### Limits / not claimed
+- **No physical-device testing** of H.263 or MPEG-4 Part 2: only host tests plus
+  `cargo check --lib --target aarch64-linux-android`. Moto was not touched. `dumpsys` availability is not a decode
+  test: on Moto G60s `video/3gpp` has AOSP `c2.android.h263.decoder` (soft, up to 352x288) and vendor
+  `c2.mtk.h263.decoder` (up to 1408x1152), but which one is chosen and whether it decodes these streams is unknown.
+- **H.263**: no CSD is ever sent; only the first intra picture's header configures the decoder (baseline short
+  header or H.263+ `PLUSPTYPE` with `UFEP=1`, including custom `CPFMT`). PB-frames, improved PB/B/EI/EP pictures
+  return `NotImplemented`; optional H.263+ modes are not interpreted. In-band picture-size changes and
+  `UFEP=0` first headers are not handled; `reconfigure` is `Invalid` — create a new decoder for another size.
+  Keyframe flags come from the container. The parser stops after the size fields; it does not validate or decode
+  macroblock data.
+- **MPEG-4 Part 2**: `csd-0` is the ESDS `DecoderSpecificInfo` (VOS/VOL), not the whole `esds` box; the caller must
+  extract it with `parse_esds_decoder_specific_info`/`mpeg4_configuration_from_esds` or pass the DSI bytes directly.
+  VOL parsing handles only rectangular shape and width/height/timing fields (no profile/level/general VOL
+  validation); a VOS-only DSI configures 0x0 dimensions, and non-rectangular shapes return `NotImplemented`.
+  In-band VOL headers, mid-stream size changes, B-frame/reorder handling and I-VOP detection are not implemented
+  (`reorder_frames = 0`; keyframe flag from the container). On Moto G60s AOSP `c2.android.mpeg4.decoder` is
+  disabled and only vendor `c2.mtk.mpeg4.decoder` serves `video/mp4v-es` (advertised Simple and AdvancedSimple;
+  AOSP's soft decoder covers only Simple), so ASP tools and B-frames depend on that vendor decoder and were not
+  device-tested.
+- Existing alpha.3 limits for AAC/Opus/VP8/VP9/AV1/H.264/H.265 and FLAC/MP3/AMR are unchanged.
+
 ## [0.3.0-alpha.1] — 2026-12-21
 
 ### Added

@@ -9,16 +9,17 @@
 //!
 //! It provides:
 //!
-//! * [`video_decoder::VideoDecoder`] — H.264, H.265, lazily configured VP8/VP9 and AV1 decoding into owned planar
-//!   I420 frames;
+//! * [`video_decoder::VideoDecoder`] — H.264, H.265, lazily configured VP8/VP9 and H.263, AV1 and MPEG-4 Part 2
+//!   decoding into owned planar I420 frames;
 //! * [`audio_decoder::AacDecoder`] — AAC (LC/SBR/PS as supported by the platform) into owned planar f32 blocks;
 //! * [`audio_decoder::OpusDecoder`] — `audio/opus` raw packets with the three Opus CSD buffers (`csd-0` =
 //!   `OpusHead`, `csd-1` = codec delay in ns, `csd-2` = seek pre-roll in ns);
 //! * [`audio_formats`] — FLAC (`audio/flac`, canonical 42-byte `fLaC` + STREAMINFO `csd-0`), MP3 (`audio/mpeg`,
 //!   CSD-less MPEG audio frames) and AMR-NB/AMR-WB (`audio/3gpp`, `audio/amr-wb`, CSD-less storage-format frames),
 //!   with host-testable parsers, `MediaFormat` descriptions, [`audio_formats::AudioCodec`] and high-level decoders;
-//! * [`video_config`] — self-contained H.264/H.265 configuration-record, VP8/VP9 keyframe-header and AV1 `av1C`
-//!   parsers that build the CSD buffers `MediaFormat` expects (`csd-0` is the whole box; `csd-1` holds configOBUs);
+//! * [`video_config`] — self-contained H.264/H.265 configuration-record, VP8/VP9 keyframe-header, H.263 picture
+//!   header, MPEG-4 Part 2 ESDS/VOL and AV1 `av1C` parsers that build the CSD buffers `MediaFormat` expects
+//!   (H.263 has no CSD; MPEG-4 `csd-0` is the ESDS `DecoderSpecificInfo`, not the whole `esds` box);
 //! * [`video_pixels`] — crop/stride/slice-height and vendor color-format aware I420 conversion;
 //! * [`audio_pcm`] — PCM timeline tracking and interleaved 16-bit/float to planar f32 conversion;
 //! * [`ffi`] — RAII over raw NDK handles, buffer guards and status checks.
@@ -61,10 +62,13 @@ pub use audio_pcm::{
 pub use error::{ErrorCategory, MediaCodecError, Result};
 pub use ffi::{clear_decoder_availability_cache, decoder_is_available};
 pub use video_config::{
-    Av1CodecConfiguration, CodingIndependentCodePoints, ColorMetadata, Size, VideoCodec, VideoConfig,
-    av1_configuration_from_codec_configuration, frame_nal_units, parse_av1_codec_configuration,
-    parse_av1_configuration, parse_h264_configuration, parse_h265_configuration, parse_video_configuration,
-    vp8_configuration_from_keyframe, vp9_configuration_from_keyframe,
+    Av1CodecConfiguration, CodingIndependentCodePoints, ColorMetadata, H263PictureHeader, H263PictureType,
+    H263SourceFormat, Mpeg4VolHeader, Size, VideoCodec, VideoConfig, av1_configuration_from_codec_configuration,
+    frame_nal_units, h263_configuration_from_picture_header, h263_picture_header,
+    h263_starts_with_picture_start_code, mpeg4_configuration_from_codec_private, mpeg4_configuration_from_esds,
+    parse_av1_codec_configuration, parse_av1_configuration, parse_esds_decoder_specific_info,
+    parse_h264_configuration, parse_h265_configuration, parse_mpeg4_configuration, parse_mpeg4_vol,
+    parse_video_configuration, vp8_configuration_from_keyframe, vp9_configuration_from_keyframe,
 };
 pub use video_decoder::{DecodedVideoFrame, QueueOutcome, VideoDecoder};
 pub use video_pixels::{I420PlaneLayout, OutputColorFormat, OutputLayout, copy_output_to_i420};
@@ -74,6 +78,8 @@ pub const MIME_HEVC: &str = video_config::MIME_HEVC;
 pub const MIME_VP9: &str = video_config::MIME_VP9;
 pub const MIME_AV1: &str = video_config::MIME_AV1;
 pub const MIME_VP8: &str = video_config::MIME_VP8;
+pub const MIME_H263: &str = video_config::MIME_H263;
+pub const MIME_MPEG4: &str = video_config::MIME_MPEG4;
 pub const MIME_AAC: &str = video_config::MIME_AAC;
 pub const MIME_OPUS: &str = audio_decoder::MIME_OPUS;
 

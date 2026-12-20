@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Synchronous ByteBuffer video decoder for H.264, H.265, VP8, VP9 and AV1.
+//! Synchronous ByteBuffer video decoder for H.264, H.265, VP8, VP9, AV1, H.263 and MPEG-4 Part 2.
 //!
 //! The decoder never lets an NDK buffer guard escape its methods. `queue_frame` copies input and releases the input
 //! guard; `drain` copies each visible output picture into an owned I420 [`DecodedVideoFrame`] and releases the NDK
@@ -18,9 +18,9 @@ use crate::ffi::{
     BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, BUFFER_FLAG_KEY_FRAME, Codec, Format, OutputEvent,
 };
 use crate::video_config::{
-    Size, VideoCodec, VideoConfig, frame_nal_units, nal_unit_is_parameter_set, parse_h264_configuration,
-    parse_h265_configuration, parse_video_configuration, vp8_configuration_from_keyframe,
-    vp9_configuration_from_keyframe,
+    Size, VideoCodec, VideoConfig, frame_nal_units, h263_configuration_from_picture_header,
+    nal_unit_is_parameter_set, parse_h264_configuration, parse_h265_configuration, parse_video_configuration,
+    vp8_configuration_from_keyframe, vp9_configuration_from_keyframe,
 };
 use crate::video_pixels::{I420PlaneLayout, OutputLayout, copy_output_to_i420};
 use std::collections::VecDeque;
@@ -83,7 +83,8 @@ pub enum QueueOutcome {
     Reconfigured,
 }
 
-/// Owns a configured, started MediaCodec video decoder. It configures lazily for VP8 and VP9 from the first keyframe.
+/// Owns a configured, started MediaCodec video decoder. It configures lazily for VP8 and VP9 from the first
+/// keyframe and for H.263 from the first intra picture.
 pub struct VideoDecoder {
     codec: Option<Codec>,
     codec_kind: VideoCodec,
@@ -99,10 +100,12 @@ pub struct VideoDecoder {
 
 impl VideoDecoder {
     /// Creates, configures and starts the codec. H.264 and H.265 require their configuration record (or Annex-B
-    /// parameter sets); AV1 requires an `av1C` box; VP8 and VP9 take an empty initialization and are configured from
-    /// the first keyframe passed to [`Self::queue_frame`].
+    /// parameter sets); AV1 requires an `av1C` box; MPEG-4 Part 2 requires the `DecoderSpecificInfo` bytes from the
+    /// ESDS (VOS/VOL start codes, see [`crate::video_config::mpeg4_configuration_from_codec_private`]); VP8, VP9 and
+    /// H.263 are configured lazily from the first keyframe/intra picture passed to [`Self::queue_frame`]. H.263 has
+    /// no codec-specific data, so `initialization_data` is ignored for it.
     pub fn new(codec: VideoCodec, initialization_data: &[u8]) -> Result<Self> {
-        if matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9) {
+        if matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::H263) {
             return Ok(Self {
                 codec: None,
                 codec_kind: codec,
@@ -183,14 +186,24 @@ impl VideoDecoder {
         self.install_config(config)
     }
 
-    /// Rebuilds the H.264/H.265 decoder from a new configuration record, for example when the container announces
-    /// one. An explicit call always creates a fresh codec (matching the original Ladybird backend), clears frames and
-    /// pending timestamps from the old stream, and queues the new CSD before the next frame. The result is `true`
-    /// when the codec was replaced; an error from codec creation leaves the old codec untouched.
+    /// Configures and starts an H.263 decoder from the first intra picture's header. Called only while the decoder
+    /// is not yet configured; on a host the parse succeeds and only the NDK codec creation returns `NotImplemented`.
+    fn install_h263_picture_config(&mut self, picture: &[u8]) -> Result<()> {
+        let config = h263_configuration_from_picture_header(picture)?;
+        self.install_config(config)
+    }
+
+    /// Rebuilds the H.264/H.265/MPEG-4 Part 2 decoder from a new configuration record, for example when the
+    /// container announces one. An explicit call always creates a fresh codec (matching the original Ladybird
+    /// backend), clears frames and pending timestamps from the old stream, and queues the new CSD before the next
+    /// frame. The result is `true` when the codec was replaced; an error from codec creation leaves the old codec
+    /// untouched. VP8, VP9 and H.263 are configured lazily and return `Invalid`: H.263 size changes need a new
+    /// decoder and an MPEG-4 Part 2 reconfiguration takes new `DecoderSpecificInfo` bytes.
     pub fn reconfigure(&mut self, initialization_data: &[u8]) -> Result<bool> {
-        if matches!(self.codec_kind, VideoCodec::Vp8 | VideoCodec::Vp9) {
+        if matches!(self.codec_kind, VideoCodec::Vp8 | VideoCodec::Vp9 | VideoCodec::H263) {
             return Err(MediaCodecError::invalid(
-                "VP8 and VP9 are configured lazily and have no explicit configuration record to reconfigure from",
+                "VP8, VP9 and H.263 are configured lazily and have no explicit configuration record to reconfigure \
+                 from",
             ));
         }
         let config = parse_video_configuration(self.codec_kind, initialization_data)?;
@@ -233,8 +246,11 @@ impl VideoDecoder {
     }
 
     /// Queues one coded access unit for the presentation timestamp in microseconds. H.264/H.265 access units are
-    /// split into NAL units (some MediaTek decoders require that); VP8/VP9/AV1 are submitted whole. `keyframe` is
-    /// supplied by the container and drives the keyframe flag and CSD resubmission.
+    /// split into NAL units (some MediaTek decoders require that); VP8/VP9/AV1/H.263/MPEG-4 Part 2 are submitted
+    /// whole. `keyframe` is supplied by the container and drives the keyframe flag and CSD resubmission. For H.263
+    /// the first queued access unit must be an intra picture: its picture header configures width/height (the
+    /// `keyframe` flag is still passed through as the buffer flag). For MPEG-4 Part 2 the `keyframe` flag comes from
+    /// the container (I-VOP detection and in-band VOL changes are not performed).
     ///
     /// If a H.264/H.265 keyframe carries a complete SPS+PPS (and VPS for H.265) whose decoding configuration differs
     /// from the active one, the codec is transparently rebuilt before this access unit is queued. Use
@@ -255,6 +271,7 @@ impl VideoDecoder {
             match self.codec_kind {
                 VideoCodec::Vp9 => self.install_vp9_keyframe_config(data)?,
                 VideoCodec::Vp8 => self.install_vp8_keyframe_config(data)?,
+                VideoCodec::H263 => self.install_h263_picture_config(data)?,
                 _ => {
                     return Err(MediaCodecError::invalid(
                         "MediaCodec video decoder has no configuration",
@@ -268,12 +285,11 @@ impl VideoDecoder {
             .map(|config| config.nal_unit_length_size)
             .ok_or_else(|| MediaCodecError::invalid("MediaCodec video decoder has no configuration"))?;
         let nal_units = frame_nal_units(self.codec_kind, data, nal_unit_length_size)?;
+        let uses_nal_units = matches!(self.codec_kind, VideoCodec::H264 | VideoCodec::H265);
         let mut outcome = QueueOutcome::Queued;
         if keyframe
-            && !matches!(self.codec_kind, VideoCodec::Vp8 | VideoCodec::Vp9)
-            && nal_units
-                .iter()
-                .any(|nal_unit| nal_unit_is_parameter_set(self.codec_kind, nal_unit))
+            && uses_nal_units
+            && nal_units.iter().any(|nal_unit| nal_unit_is_parameter_set(self.codec_kind, nal_unit))
         {
             if let Some(new_config) = in_band_configuration(self.codec_kind, &nal_units) {
                 let differs = self
@@ -300,10 +316,7 @@ impl VideoDecoder {
             self.resubmit_csd = false;
         }
         let presentation_time_us = u64::try_from(pts_us).unwrap_or(0);
-        if matches!(self.codec_kind, VideoCodec::Vp8 | VideoCodec::Vp9) {
-            let flags = if keyframe { BUFFER_FLAG_KEY_FRAME } else { 0 };
-            self.queue_input_buffer(data, presentation_time_us, flags)?;
-        } else {
+        if uses_nal_units {
             for (index, nal_unit) in nal_units.iter().enumerate() {
                 let flags = if keyframe && index == 0 {
                     BUFFER_FLAG_KEY_FRAME
@@ -312,6 +325,10 @@ impl VideoDecoder {
                 };
                 self.queue_input_buffer(nal_unit, presentation_time_us, flags)?;
             }
+        } else {
+            // VP8, VP9, AV1, H.263 and MPEG-4 Part 2 are byte streams without NAL units: queue the access unit whole.
+            let flags = if keyframe { BUFFER_FLAG_KEY_FRAME } else { 0 };
+            self.queue_input_buffer(data, presentation_time_us, flags)?;
         }
         self.submitted_frames.push_back(pts_us);
         Ok(outcome)
@@ -499,7 +516,7 @@ fn in_band_configuration(codec: VideoCodec, nal_units: &[&[u8]]) -> Option<Video
                 && nal_units.iter().any(|nal| h265_nal_type(nal) == Some(33))
                 && nal_units.iter().any(|nal| h265_nal_type(nal) == Some(34))
         }
-        VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Av1 => return None,
+        VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Av1 | VideoCodec::H263 | VideoCodec::Mpeg4 => return None,
     };
     if !complete_sets {
         return None;
@@ -512,7 +529,7 @@ fn in_band_configuration(codec: VideoCodec, nal_units: &[&[u8]]) -> Option<Video
     match codec {
         VideoCodec::H264 => parse_h264_configuration(&annex_b).ok(),
         VideoCodec::H265 => parse_h265_configuration(&annex_b).ok(),
-        VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Av1 => None,
+        VideoCodec::Vp9 | VideoCodec::Vp8 | VideoCodec::Av1 | VideoCodec::H263 | VideoCodec::Mpeg4 => None,
     }
 }
 
@@ -635,5 +652,142 @@ mod tests {
         assert_eq!(take_submitted_timestamp(&mut timestamps, 999), 100);
         assert_eq!(take_submitted_timestamp(&mut timestamps, 999), 200);
         assert_eq!(take_submitted_timestamp(&mut timestamps, 999), 999);
+    }
+
+    struct TestBitWriter {
+        bytes: Vec<u8>,
+        bit_count: usize,
+    }
+
+    impl TestBitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bit_count: 0,
+            }
+        }
+
+        fn write_bits(&mut self, value: u32, count: usize) {
+            for shift in (0..count).rev() {
+                if self.bit_count.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                let last = self.bytes.len() - 1;
+                self.bytes[last] = (self.bytes[last] << 1) | (((value >> shift) & 1) as u8);
+                self.bit_count += 1;
+            }
+        }
+    }
+
+    fn h263_short_header(format: u8, inter: bool) -> Vec<u8> {
+        let mut writer = TestBitWriter::new();
+        writer.write_bits(0x20, 22); // PSC
+        writer.write_bits(0, 8); // TR
+        writer.write_bits(1, 1); // PTYPE marker
+        writer.write_bits(0, 4); // id, split screen, camera, freeze
+        writer.write_bits(u32::from(format), 3);
+        writer.write_bits(u32::from(inter), 1);
+        writer.write_bits(0, 4); // long vectors, SAC, advanced prediction, PB-frame
+        writer.write_bits(5, 5); // PQUANT
+        writer.write_bits(0, 1); // CPM
+        writer.write_bits(0, 1); // PEI
+        writer.write_bits(0, 16); // payload stand-in
+        writer.bytes
+    }
+
+    fn mpeg4_vol_dsi(width: u32, height: u32) -> Vec<u8> {
+        let mut writer = TestBitWriter::new();
+        writer.write_bits(0, 1); // random_accessible_vol
+        writer.write_bits(1, 8); // video_object_type_indication
+        writer.write_bits(0, 1); // is_object_layer_identifier
+        writer.write_bits(1, 4); // aspect_ratio_info
+        writer.write_bits(0, 1); // vol_control_parameters
+        writer.write_bits(0, 2); // rectangular shape
+        writer.write_bits(1, 1); // marker
+        writer.write_bits(1000, 16); // vop_time_increment_resolution
+        writer.write_bits(1, 1); // marker
+        writer.write_bits(0, 1); // fixed_vop_rate
+        writer.write_bits(1, 1); // marker
+        writer.write_bits(width, 13);
+        writer.write_bits(1, 1); // marker
+        writer.write_bits(height, 13);
+        writer.write_bits(1, 1); // marker
+        writer.write_bits(0, 16); // trailing VOL payload stand-in
+        let mut result = vec![0x00, 0x00, 0x01, 0xB0, 0x01, 0x00, 0x00, 0x01, 0x20];
+        result.extend_from_slice(&writer.bytes);
+        result
+    }
+
+    #[test]
+    fn lazy_h263_construction_succeeds_on_host_and_only_ndk_creation_fails() {
+        let intra_qcif = h263_short_header(2, false);
+        let inter_qcif = h263_short_header(2, true);
+
+        // No configuration record is parsed and no NDK codec is created during `new` (initialization data is
+        // ignored because H.263 never sends codec-specific data).
+        let mut decoder = VideoDecoder::new(VideoCodec::H263, &[]).expect("lazy H.263 construction");
+        assert_eq!(decoder.codec(), VideoCodec::H263);
+        // The first intra picture is parsed (176x144) and installs a config; only the NDK creation fails on a host.
+        let error = decoder.queue_frame(&intra_qcif, 0, true).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+
+        let mut decoder = VideoDecoder::new(VideoCodec::H263, &[0xDE, 0xAD]).expect("lazy H.263 construction");
+        let error = decoder.queue_frame(&intra_qcif, 0, true).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+
+        // An inter picture cannot configure a lazy H.263 decoder.
+        let mut decoder = VideoDecoder::new(VideoCodec::H263, &[]).expect("lazy H.263 construction");
+        let error = decoder.queue_frame(&inter_qcif, 0, false).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::NeedsResubmission);
+
+        // A bad start code is rejected by the parser before any codec creation.
+        let mut decoder = VideoDecoder::new(VideoCodec::H263, &[]).expect("lazy H.263 construction");
+        let error = decoder.queue_frame(&[0x00, 0x00, 0x40, 0, 0, 0, 0, 0], 0, true).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::Corrupted);
+
+        // H.263 has no explicit configuration record to reconfigure from.
+        let mut decoder = VideoDecoder::new(VideoCodec::H263, &[]).expect("lazy H.263 construction");
+        let error = decoder.reconfigure(&intra_qcif).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::Invalid);
+    }
+
+    #[test]
+    fn mpeg4_dsi_configuration_reaches_ndk_and_bad_dsi_is_rejected_first() {
+        let dsi = mpeg4_vol_dsi(640, 480);
+
+        // A valid DecoderSpecificInfo (VOS + VOL, 640x480) is parsed into a config; on a host only the NDK codec
+        // creation step fails, which proves the CSD path was accepted.
+        let error = match VideoDecoder::new(VideoCodec::Mpeg4, &dsi) {
+            Ok(_) => panic!("host must not create an Android codec"),
+            Err(error) => error,
+        };
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+
+        // A DSI with only VOS (no VOL dimensions yet) also reaches the NDK boundary with 0x0 sizes.
+        let error = match VideoDecoder::new(VideoCodec::Mpeg4, &[0x00, 0x00, 0x01, 0xB0, 0x01]) {
+            Ok(_) => panic!("host must not create an Android codec"),
+            Err(error) => error,
+        };
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+
+        // Empty or non-start-code data fails in the parser, before codec creation.
+        for bad in [&[][..], &[0x11, 0x22, 0x33][..], &[0x00, 0x00, 0x01, 0xB6, 0x00][..]] {
+            let error = match VideoDecoder::new(VideoCodec::Mpeg4, bad) {
+                Ok(_) => panic!("invalid DSI must not construct a decoder"),
+                Err(error) => error,
+            };
+            assert_eq!(error.category(), ErrorCategory::Corrupted);
+        }
+    }
+
+    #[test]
+    fn h263_and_mpeg4_have_no_in_band_parameter_set_reconfiguration() {
+        let h263_intra = h263_short_header(2, false);
+        assert!(in_band_configuration(VideoCodec::H263, &[&h263_intra]).is_none());
+        let vol = [0x00, 0x00, 0x01, 0x20, 0x00, 0x00];
+        let vop = [0x00, 0x00, 0x01, 0xB6, 0x00, 0x00];
+        assert!(in_band_configuration(VideoCodec::Mpeg4, &[&vol, &vop]).is_none());
+        assert!(!nal_unit_is_parameter_set(VideoCodec::H263, &h263_intra));
+        assert!(!nal_unit_is_parameter_set(VideoCodec::Mpeg4, &vol));
     }
 }
