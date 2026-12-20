@@ -8,8 +8,9 @@
 //! Preparation of the configuration expected by an Android MediaCodec video decoder.
 //!
 //! H.264 and H.265 arrive either as an ISO-BMFF configuration record or as Annex-B parameter sets and are converted
-//! to the Annex-B CSD buffers `MediaFormat` accepts. VP9 has no parameter sets, so its layout is taken lazily from
-//! the first keyframe. The parsers are intentionally self-contained and use only the standard library.
+//! to the Annex-B CSD buffers `MediaFormat` accepts. VP8 and VP9 have no parameter sets, so their layout is taken
+//! lazily from the first keyframe (for VP8 the keyframe header carries the coded width and height). The parsers are
+//! intentionally self-contained and use only the standard library.
 
 use crate::bit_reader::{BitReader, RbspBitReader};
 use crate::error::{ErrorCategory, MediaCodecError, Result};
@@ -1355,8 +1356,53 @@ pub fn vp9_configuration_from_keyframe(data: &[u8]) -> Result<VideoConfig> {
     })
 }
 
-/// Parses the configuration known before the first frame. VP9 requires a keyframe and therefore returns
-/// `NotImplemented` here; use [`vp9_configuration_from_keyframe`] instead.
+/// Builds the VP8 decoder configuration from the first keyframe. VP8 has no out-of-band configuration record; the
+/// uncompressed keyframe header carries the start code and the 14-bit coded width/height. MediaCodec learns the rest
+/// from the bitstream, so the resulting [`VideoConfig`] has no CSD and is submitted as a single frame.
+pub fn vp8_configuration_from_keyframe(data: &[u8]) -> Result<VideoConfig> {
+    if data.len() < 3 {
+        return Err(MediaCodecError::corrupted("VP8 frame is truncated"));
+    }
+    // Frame tag bit 0: 0 = keyframe, 1 = interframe.
+    if data[0] & 1 != 0 {
+        return Err(MediaCodecError::with_description(
+            ErrorCategory::NeedsResubmission,
+            "VP8 MediaCodec decoder needs a keyframe to start",
+        ));
+    }
+    if data.len() < 10 {
+        return Err(MediaCodecError::corrupted("VP8 keyframe header is truncated"));
+    }
+    if data[3..6] != [0x9d, 0x01, 0x2a] {
+        return Err(MediaCodecError::corrupted("VP8 keyframe does not contain the start code"));
+    }
+    let width_field = u16::from_le_bytes([data[6], data[7]]);
+    let height_field = u16::from_le_bytes([data[8], data[9]]);
+    // The two high bits of each dimension are horizontal/vertical scale factors, which RFC 6386 requires to be zero.
+    if width_field & 0xC000 != 0 || height_field & 0xC000 != 0 {
+        return Err(MediaCodecError::not_implemented(
+            "VP8 keyframe dimension scaling is not supported",
+        ));
+    }
+    let width = u32::from(width_field & 0x3FFF);
+    let height = u32::from(height_field & 0x3FFF);
+    if width == 0 || height == 0 {
+        return Err(MediaCodecError::corrupted("The VP8 keyframe has no usable size"));
+    }
+    Ok(VideoConfig {
+        codec: VideoCodec::Vp8,
+        mime: MIME_VP8,
+        coded_size: Size::new(width, height),
+        display_size: Size::new(width, height),
+        csd: Vec::new(),
+        nal_unit_length_size: 0,
+        reorder_frames: 0,
+        color_metadata: ColorMetadata::default(),
+    })
+}
+
+/// Parses the configuration known before the first frame. VP8 and VP9 require a keyframe and therefore return
+/// `NotImplemented` here; use [`vp8_configuration_from_keyframe`] or [`vp9_configuration_from_keyframe`] instead.
 pub fn parse_video_configuration(codec: VideoCodec, initialization_data: &[u8]) -> Result<VideoConfig> {
     match codec {
         VideoCodec::H264 => parse_h264_configuration(initialization_data),
@@ -1371,8 +1417,8 @@ pub fn parse_video_configuration(codec: VideoCodec, initialization_data: &[u8]) 
     }
 }
 
-/// Splits one access unit into NAL units for separate queueing (needed by some MediaTek decoders). VP9 is returned
-/// as a single unit.
+/// Splits one access unit into NAL units for separate queueing (needed by some MediaTek decoders). VP8, VP9 and AV1
+/// are returned as a single unit.
 pub fn frame_nal_units(codec: VideoCodec, data: &[u8], nal_unit_length_size: u8) -> Result<Vec<&[u8]>> {
     if data.is_empty() {
         return Err(MediaCodecError::corrupted("A coded frame has no data"));
@@ -1692,6 +1738,57 @@ mod tests {
         assert_eq!(config.color_metadata.cicp.matrix_coefficients, 2);
         let error = vp9_configuration_from_keyframe(&[0x49, 0x83, 0x42]).unwrap_err();
         assert_eq!(error.category(), ErrorCategory::NeedsResubmission);
+    }
+
+    // A minimal VP8 keyframe header: frame tag (keyframe, show_frame, first-partition size 7), start code,
+    // 320x240 little-endian dimensions.
+    const VP8_KEYFRAME_320X240: [u8; 10] = [0xF0, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00];
+
+    #[test]
+    fn vp8_configuration_comes_from_the_first_keyframe() {
+        let config = vp8_configuration_from_keyframe(&VP8_KEYFRAME_320X240).expect("vp8 keyframe");
+        assert_eq!(config.codec, VideoCodec::Vp8);
+        assert_eq!(config.mime, MIME_VP8);
+        assert_eq!(config.coded_size, Size::new(320, 240));
+        assert_eq!(config.display_size, Size::new(320, 240));
+        assert!(config.csd.is_empty());
+        assert_eq!(config.nal_unit_length_size, 0);
+        // VP8 access units are never split and never carry parameter sets.
+        let units = frame_nal_units(VideoCodec::Vp8, &VP8_KEYFRAME_320X240, 0).expect("single unit");
+        assert_eq!(units, vec![&VP8_KEYFRAME_320X240[..]]);
+        assert!(!nal_unit_is_parameter_set(VideoCodec::Vp8, &VP8_KEYFRAME_320X240));
+        assert_eq!(parse_video_configuration(VideoCodec::Vp8, &[]).unwrap_err().category(), ErrorCategory::NotImplemented);
+    }
+
+    #[test]
+    fn vp8_keyframe_parser_rejects_interframes_truncation_and_bad_size() {
+        // Frame tag bit 0 set: interframe, not usable to configure the decoder.
+        let mut interframe = VP8_KEYFRAME_320X240;
+        interframe[0] |= 1;
+        assert_eq!(
+            vp8_configuration_from_keyframe(&interframe).unwrap_err().category(),
+            ErrorCategory::NeedsResubmission
+        );
+        assert_eq!(
+            vp8_configuration_from_keyframe(&VP8_KEYFRAME_320X240[..3]).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+        let mut bad_start_code = VP8_KEYFRAME_320X240;
+        bad_start_code[3] = 0;
+        assert_eq!(
+            vp8_configuration_from_keyframe(&bad_start_code).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+        let zero_size = [0xF0, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            vp8_configuration_from_keyframe(&zero_size).unwrap_err().category(),
+            ErrorCategory::Corrupted
+        );
+        let scaled = [0xF0, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x41, 0xF0, 0x00];
+        assert_eq!(
+            vp8_configuration_from_keyframe(&scaled).unwrap_err().category(),
+            ErrorCategory::NotImplemented
+        );
     }
 
     #[rustfmt::skip]

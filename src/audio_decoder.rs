@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Synchronous ByteBuffer AAC decoder (`audio/mp4a-latm`).
+//! Synchronous ByteBuffer AAC (`audio/mp4a-latm`) and Opus (`audio/opus`) decoders.
 //!
 //! The decoder asks the platform for float PCM first and, if the configuration is refused, creates a fresh codec
 //! configured for 16-bit PCM. The actual output format is always read back from the codec: some MediaTek decoders
@@ -19,6 +19,8 @@ use crate::ffi::{BUFFER_FLAG_CODEC_CONFIG, BUFFER_FLAG_END_OF_STREAM, Codec, For
 pub const MEDIA_CODEC_DECODER_NAME: &str = "MediaCodec (Android)";
 pub const MIME_AAC: &str = "audio/mp4a-latm";
 pub const MIME_OPUS: &str = "audio/opus";
+/// Opus always decodes at 48 kHz; `OpusHead::input_sample_rate` is informational only.
+pub const OPUS_SAMPLE_RATE: u32 = 48_000;
 
 const INPUT_WAIT_TIMEOUT_US: i64 = 5_000;
 const INPUT_QUEUE_ATTEMPTS: u32 = 200;
@@ -28,6 +30,7 @@ const OUTPUT_WAIT_ATTEMPTS: u32 = 200;
 /// AAC decoder for LC, SBR and PS streams carried as raw access units with an AudioSpecificConfig.
 pub struct AacDecoder {
     codec: Option<Codec>,
+    mime: &'static str,
     container_sample_spec: AudioSampleSpec,
     codec_specific_data: Vec<u8>,
     requested_float_samples: bool,
@@ -71,21 +74,21 @@ fn parse_audio_output_format(
     Ok((spec, encoding))
 }
 
-fn copy_audio_specific_config(audio_specific_config: &[u8]) -> Result<Vec<u8>> {
-    if audio_specific_config.is_empty() {
+fn copy_codec_specific_data(codec_specific_data: &[u8]) -> Result<Vec<u8>> {
+    if codec_specific_data.is_empty() {
         return Err(MediaCodecError::not_implemented(
-            "MediaCodec cannot decode AAC without an AudioSpecificConfig",
+            "MediaCodec cannot decode without codec-specific data",
         ));
     }
-    if audio_specific_config.len() > i32::MAX as usize {
+    if codec_specific_data.len() > i32::MAX as usize {
         return Err(MediaCodecError::invalid(
             "Codec configuration is too large for MediaCodec",
         ));
     }
     let mut copy = Vec::new();
-    copy.try_reserve_exact(audio_specific_config.len())
-        .map_err(|_| MediaCodecError::memory("Failed to allocate the AAC AudioSpecificConfig"))?;
-    copy.extend_from_slice(audio_specific_config);
+    copy.try_reserve_exact(codec_specific_data.len())
+        .map_err(|_| MediaCodecError::memory("Failed to allocate the codec-specific data"))?;
+    copy.extend_from_slice(codec_specific_data);
     Ok(copy)
 }
 
@@ -94,10 +97,18 @@ impl AacDecoder {
     /// DecoderSpecificInfo); raw AAC frames without ADTS are then passed to [`Self::queue`].
     pub fn new(sample_rate: u32, channel_count: u8, audio_specific_config: &[u8]) -> Result<Self> {
         let container_sample_spec = AudioSampleSpec::new(sample_rate, channel_count)?;
-        let codec_specific_data = copy_audio_specific_config(audio_specific_config)?;
+        Self::new_with_codec_specific_data(MIME_AAC, container_sample_spec, audio_specific_config)
+    }
 
+    fn new_with_codec_specific_data(
+        mime: &'static str,
+        container_sample_spec: AudioSampleSpec,
+        codec_specific_data: &[u8],
+    ) -> Result<Self> {
+        let codec_specific_data = copy_codec_specific_data(codec_specific_data)?;
         let mut decoder = Self {
             codec: None,
+            mime,
             container_sample_spec,
             codec_specific_data,
             requested_float_samples: false,
@@ -114,9 +125,9 @@ impl AacDecoder {
     }
 
     fn start_new_codec(&self, request_float_samples: bool) -> Result<Codec> {
-        let mut codec = Codec::create_decoder(MIME_AAC)?;
+        let mut codec = Codec::create_decoder(self.mime)?;
         let mut format = Format::new()?;
-        format.set_mime(MIME_AAC)?;
+        format.set_mime(self.mime)?;
         let sample_rate = i32::try_from(self.container_sample_spec.sample_rate())
             .map_err(|_| MediaCodecError::invalid("Sample rate does not fit MediaFormat"))?;
         format.set_i32("sample-rate", sample_rate);
@@ -146,11 +157,16 @@ impl AacDecoder {
     /// An identical configuration is a no-op. If creation of the replacement fails, the decoder is left without a
     /// codec rather than continuing to emit samples under the old configuration.
     pub fn reconfigure(&mut self, audio_specific_config: &[u8]) -> Result<()> {
-        let replacement = copy_audio_specific_config(audio_specific_config)?;
-        if replacement == self.codec_specific_data {
+        let replacement = copy_codec_specific_data(audio_specific_config)?;
+        self.reconfigure_prepared(self.container_sample_spec, replacement)
+    }
+
+    fn reconfigure_prepared(&mut self, container_sample_spec: AudioSampleSpec, replacement: Vec<u8>) -> Result<()> {
+        if replacement == self.codec_specific_data && container_sample_spec == self.container_sample_spec {
             return Ok(());
         }
         self.codec = None;
+        self.container_sample_spec = container_sample_spec;
         self.codec_specific_data = replacement;
         self.reset_stream_state();
         self.create_codec()
@@ -170,7 +186,10 @@ impl AacDecoder {
                 let codec = self.start_new_codec(false)?;
                 self.codec = Some(codec);
                 self.requested_float_samples = false;
-                eprintln!("tenlux-mediacodec: AAC decoder refused float PCM; using 16-bit PCM");
+                eprintln!(
+                    "tenlux-mediacodec: {} decoder refused float PCM; using 16-bit PCM",
+                    self.mime
+                );
                 Ok(())
             }
         }
@@ -395,13 +414,13 @@ mod tests {
     }
 
     #[test]
-    fn audio_specific_config_copy_rejects_empty_and_keeps_bytes_exact() {
+    fn codec_specific_data_copy_rejects_empty_and_keeps_bytes_exact() {
         assert_eq!(
-            copy_audio_specific_config(&[]).unwrap_err().category(),
+            copy_codec_specific_data(&[]).unwrap_err().category(),
             ErrorCategory::NotImplemented
         );
         let asc = [0x12, 0x10, 0x56, 0xE5, 0x00];
-        assert_eq!(copy_audio_specific_config(&asc).unwrap(), asc);
+        assert_eq!(copy_codec_specific_data(&asc).unwrap(), asc);
     }
 
     #[test]
@@ -438,8 +457,121 @@ mod tests {
         v[8] = 0;
         assert!(parse_opus_head(&v).is_err());
     }
+
+    const OPUS_HEAD_48K_STEREO: [u8; 19] = [
+        0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64, 0x01, 0x02, 0x80, 0x01, 0x80, 0xbb, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ];
+
+    fn opus_head_family1_4ch() -> [u8; 25] {
+        let mut packet = [0u8; 25];
+        packet[..19].copy_from_slice(&OPUS_HEAD_48K_STEREO);
+        packet[9] = 4;
+        packet[18] = 1;
+        packet[19] = 2; // stream count
+        packet[20] = 2; // coupled stream count
+        packet[21..25].copy_from_slice(&[0, 1, 2, 3]);
+        packet
+    }
+
+    #[test]
+    fn opus_media_format_description_keeps_the_whole_opus_head_in_csd0() {
+        let head = parse_opus_head(&OPUS_HEAD_48K_STEREO).expect("stereo OpusHead");
+        assert_eq!(head.csd(), &OPUS_HEAD_48K_STEREO[..]);
+        assert!(head.channel_mapping.is_none());
+        let spec = opus_media_format_description(&head, false);
+        assert_eq!(spec.mime, MIME_OPUS);
+        assert_eq!(spec.mime, "audio/opus");
+        assert_eq!(spec.sample_rate, 48_000);
+        assert_eq!(spec.channel_count, 2);
+        assert_eq!(spec.csd_0, OPUS_HEAD_48K_STEREO.to_vec());
+        assert_eq!(spec.csd_0.len(), 19);
+        assert_eq!(spec.pcm_encoding, None);
+        let float = opus_media_format_description(&head, true);
+        assert_eq!(float.pcm_encoding, Some(ENCODING_PCM_FLOAT));
+        // The input rate in OpusHead is informational: the format always requests 48 kHz.
+        let mut at_44100 = OPUS_HEAD_48K_STEREO;
+        at_44100[12..16].copy_from_slice(&44_100u32.to_le_bytes());
+        let head = parse_opus_head(&at_44100).expect("44.1 kHz input-rate field");
+        assert_eq!(head.input_sample_rate, 44_100);
+        assert_eq!(opus_media_format_description(&head, false).sample_rate, 48_000);
+        // On a non-Android host the real NDK Format cannot be created; that is the only failure.
+        let error = opus_media_format(&head, false).unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+    }
+
+    #[test]
+    fn opus_head_parses_family1_channel_mapping_table() {
+        let packet = opus_head_family1_4ch();
+        let head = parse_opus_head(&packet).expect("family 1 4-channel OpusHead");
+        assert_eq!(head.mapping_family, 1);
+        assert_eq!(head.channel_count, 4);
+        let mapping = head.channel_mapping.as_ref().expect("channel mapping table");
+        assert_eq!(mapping.stream_count, 2);
+        assert_eq!(mapping.coupled_count, 2);
+        assert_eq!(mapping.channel_mapping, vec![0, 1, 2, 3]);
+        assert_eq!(head.csd(), &packet[..]);
+        let spec = opus_media_format_description(&head, false);
+        assert_eq!(spec.sample_rate, 48_000);
+        assert_eq!(spec.channel_count, 4);
+        assert_eq!(spec.csd_0, packet.to_vec());
+        // A silent mapped channel (255) is valid per RFC 7845.
+        let mut with_silence = packet;
+        with_silence[24] = 255;
+        assert!(parse_opus_head(&with_silence).is_ok());
+        // Trailing container bytes after the mapping table do not become part of csd-0.
+        let mut with_padding = packet.to_vec();
+        with_padding.extend_from_slice(&[0xaa, 0xbb]);
+        let head = parse_opus_head(&with_padding).expect("trailing bytes are ignored");
+        assert_eq!(head.csd(), &packet[..]);
+    }
+
+    #[test]
+    fn opus_head_rejects_malformed_family1_and_family0_multichannel() {
+        let packet = opus_head_family1_4ch();
+        let category = |data: &[u8]| parse_opus_head(data).unwrap_err().category();
+        assert_eq!(category(&packet[..24]), ErrorCategory::Corrupted);
+        let mut zero_streams = packet;
+        zero_streams[19] = 0;
+        assert_eq!(category(&zero_streams), ErrorCategory::Corrupted);
+        let mut too_many_coupled = packet;
+        too_many_coupled[20] = 3;
+        assert_eq!(category(&too_many_coupled), ErrorCategory::Corrupted);
+        let mut wrong_total = packet;
+        wrong_total[19] = 3;
+        assert_eq!(category(&wrong_total), ErrorCategory::Corrupted);
+        let mut bad_index = packet;
+        bad_index[24] = 4;
+        assert_eq!(category(&bad_index), ErrorCategory::Corrupted);
+        let mut family0_four_channels = OPUS_HEAD_48K_STEREO;
+        family0_four_channels[9] = 4;
+        assert_eq!(category(&family0_four_channels), ErrorCategory::Corrupted);
+    }
+
+    #[test]
+    fn opus_decoder_validates_the_header_then_reports_not_implemented_on_host() {
+        let error = match OpusDecoder::new(&opus_head_family1_4ch()) {
+            Ok(_) => panic!("host must not create an Android codec"),
+            Err(error) => error,
+        };
+        assert_eq!(error.category(), ErrorCategory::NotImplemented);
+        let error = match OpusDecoder::new(&[0x4f, 0x70]) {
+            Ok(_) => panic!("a truncated OpusHead must be rejected before the codec"),
+            Err(error) => error,
+        };
+        assert_eq!(error.category(), ErrorCategory::Corrupted);
+    }
 }
 
+
+/// Channel mapping table of an `OpusHead` with mapping family 1 (RFC 7845 section 5.1.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpusChannelMapping {
+    pub stream_count: u8,
+    pub coupled_count: u8,
+    /// One output-channel index per channel: `0..streams+coupled-1`, or 255 for a silent channel.
+    pub channel_mapping: Vec<u8>,
+}
 
 /// Opus identification header (the `OpusHead` packet / CodecPrivate / OpusSpecificBox payload).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -450,12 +582,25 @@ pub struct OpusHead {
     pub input_sample_rate: u32,
     pub output_gain: i16,
     pub mapping_family: u8,
+    /// Present for mapping family 1; `None` for family 0 (mono/stereo, no table).
+    pub channel_mapping: Option<OpusChannelMapping>,
+    csd: Vec<u8>,
 }
 
-/// Parses the OpusHead packet (magic `OpusHead`, version, channels, pre-skip, input rate, output gain,
-/// mapping family). Returns `Corrupted` on malformed bytes. Container parsers (Matroska/WebM `CodecPrivate`,
-/// Ogg `OpusHead`, ISOBMFF `dOps`) feed the raw packet here; an `audio/opus` decoder cannot be configured
-/// without the identification header.
+impl OpusHead {
+    /// The complete raw `OpusHead` packet (including the family-1 channel mapping table). This is byte-for-byte what
+    /// [`opus_media_format`] puts into `csd-0`.
+    pub fn csd(&self) -> &[u8] {
+        &self.csd
+    }
+}
+
+/// Parses the `OpusHead` packet (magic `OpusHead`, version, channels, pre-skip, input rate, output gain,
+/// mapping family, and the family-1 channel mapping table). Returns `Corrupted` on malformed bytes and
+/// `NotImplemented` for unsupported versions or mapping families above 1. Matroska/WebM `CodecPrivate` and Ogg
+/// `OpusHead` carry this raw packet; an `audio/opus` decoder cannot be configured without the identification header.
+/// ISOBMFF `dOps` (OpusSpecificBox) has a different layout and must be converted by the caller. Trailing bytes after
+/// the mapping table are ignored.
 pub fn parse_opus_head(data: &[u8]) -> Result<OpusHead> {
     if data.len() < 19 {
         return Err(MediaCodecError::corrupted("OpusHead packet is truncated"));
@@ -483,6 +628,53 @@ pub fn parse_opus_head(data: &[u8]) -> Result<OpusHead> {
             "Opus mapping family {mapping_family} is not supported yet"
         )));
     }
+    let (channel_mapping, csd_length) = if mapping_family == 0 {
+        // Family 0 has an implicit stereo/mono layout and no mapping table.
+        if channel_count > 2 {
+            return Err(MediaCodecError::corrupted(
+                "Opus mapping family 0 supports only one or two channels",
+            ));
+        }
+        (None, 19usize)
+    } else {
+        let csd_length = 21 + usize::from(channel_count);
+        if data.len() < csd_length {
+            return Err(MediaCodecError::corrupted("OpusHead channel mapping table is truncated"));
+        }
+        let stream_count = data[19];
+        let coupled_count = data[20];
+        if stream_count == 0 {
+            return Err(MediaCodecError::corrupted("OpusHead stream count is zero"));
+        }
+        if coupled_count > stream_count {
+            return Err(MediaCodecError::corrupted(
+                "OpusHead coupled stream count exceeds the stream count",
+            ));
+        }
+        let coded_channels = u16::from(stream_count) + u16::from(coupled_count);
+        if coded_channels != u16::from(channel_count) {
+            return Err(MediaCodecError::corrupted(
+                "OpusHead stream and coupled counts do not add up to the channel count",
+            ));
+        }
+        let mapping = &data[21..csd_length];
+        if mapping
+            .iter()
+            .any(|&index| index != 255 && u16::from(index) >= coded_channels)
+        {
+            return Err(MediaCodecError::corrupted(
+                "OpusHead channel mapping index is out of range",
+            ));
+        }
+        (
+            Some(OpusChannelMapping {
+                stream_count,
+                coupled_count,
+                channel_mapping: mapping.to_vec(),
+            }),
+            csd_length,
+        )
+    };
     Ok(OpusHead {
         version,
         channel_count,
@@ -490,28 +682,131 @@ pub fn parse_opus_head(data: &[u8]) -> Result<OpusHead> {
         input_sample_rate,
         output_gain,
         mapping_family,
+        channel_mapping,
+        csd: data[..csd_length].to_vec(),
     })
 }
 
-/// Builds the `audio/opus` `MediaFormat` from an `OpusHead`: `csd-0` = the raw OpusHead packet (Android accepts
-/// the identification header as codec-specific data), `sample-rate`/`channel-count` from the header. The caller
-/// reads `pre_skip` and discards those samples after the first drain; this crate does not drop them.
-pub fn opus_media_format(head: &OpusHead, request_float_samples: bool) -> Result<Format> {
-    let mut format = Format::new()?;
-    format.set_mime(MIME_OPUS)?;
-    let sample_rate = i32::try_from(head.input_sample_rate)
-        .map_err(|_| MediaCodecError::invalid("Opus sample rate does not fit MediaFormat"))?;
-    format.set_i32("sample-rate", sample_rate);
-    format.set_i32("channel-count", i32::from(head.channel_count));
-    if request_float_samples {
-        format.set_i32("pcm-encoding", ENCODING_PCM_FLOAT);
+/// Pure, NDK-independent description of the `MediaFormat` that [`opus_media_format`] applies. Kept separate so the
+/// exact MIME, sample rate, channel count, `csd-0` bytes and optional float encoding can be asserted on the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpusMediaFormatSpec {
+    pub mime: &'static str,
+    pub sample_rate: i32,
+    pub channel_count: i32,
+    pub csd_0: Vec<u8>,
+    pub pcm_encoding: Option<i32>,
+}
+
+/// Returns the exact values [`opus_media_format`] writes into `MediaFormat`. `sample-rate` is always
+/// [`OPUS_SAMPLE_RATE`] (48 kHz): Opus decoding is always 48 kHz and `OpusHead::input_sample_rate` is informational.
+pub fn opus_media_format_description(head: &OpusHead, request_float_samples: bool) -> OpusMediaFormatSpec {
+    OpusMediaFormatSpec {
+        mime: MIME_OPUS,
+        sample_rate: OPUS_SAMPLE_RATE as i32,
+        channel_count: i32::from(head.channel_count),
+        csd_0: head.csd.clone(),
+        pcm_encoding: request_float_samples.then_some(ENCODING_PCM_FLOAT),
     }
-    // The NDK does not parse OpusHead itself: the whole packet is the csd-0 the platform expects (identification
-    // header, not the codec-private of container): copy it verbatim so the platform sees version/channels/pre-skip.
-    let mut csd = Vec::new();
-    csd.try_reserve_exact(head.pre_skip as usize + 19)
-        .map_err(|_| MediaCodecError::memory("Failed to allocate the OpusHead csd-0"))?;
-    csd.extend_from_slice(&head.pre_skip.to_le_bytes());
-    format.set_csd(0, &csd)?;
+}
+
+/// Builds the `audio/opus` `MediaFormat` from an `OpusHead`: `csd-0` is the complete raw `OpusHead` packet (the
+/// identification header, including the channel mapping table for family 1), `sample-rate` is always 48000 and
+/// `channel-count` comes from the header; optionally requests float `pcm-encoding`.
+///
+/// The decoder does not drop `pre_skip` samples: the caller discards the first `head.pre_skip` 48 kHz sample frames
+/// after the first drain.
+pub fn opus_media_format(head: &OpusHead, request_float_samples: bool) -> Result<Format> {
+    let spec = opus_media_format_description(head, request_float_samples);
+    let mut format = Format::new()?;
+    format.set_mime(spec.mime)?;
+    format.set_i32("sample-rate", spec.sample_rate);
+    format.set_i32("channel-count", spec.channel_count);
+    if let Some(pcm_encoding) = spec.pcm_encoding {
+        format.set_i32("pcm-encoding", pcm_encoding);
+    }
+    format.set_csd(0, &spec.csd_0)?;
     Ok(format)
+}
+
+/// High-level synchronous `audio/opus` decoder. It takes the raw `OpusHead` packet as codec-specific data and decodes
+/// raw Opus packets queued with their presentation timestamps, reusing the same owned planar-f32 PCM pipeline as
+/// [`AacDecoder`]. Opus always decodes at 48 kHz; the decoded PCM still includes the `pre_skip` samples, which the
+/// caller must discard (see [`Self::head`]).
+pub struct OpusDecoder {
+    inner: AacDecoder,
+    head: OpusHead,
+}
+
+impl OpusDecoder {
+    /// Parses `opus_head` (the raw identification header) and creates/starts the codec with the whole packet as
+    /// `csd-0`. Returns `NotImplemented` on non-Android hosts, after the header has been validated.
+    pub fn new(opus_head: &[u8]) -> Result<Self> {
+        Self::from_head(parse_opus_head(opus_head)?)
+    }
+
+    /// Creates the decoder from an already parsed [`OpusHead`].
+    pub fn from_head(head: OpusHead) -> Result<Self> {
+        let container_sample_spec = AudioSampleSpec::new(OPUS_SAMPLE_RATE, head.channel_count)?;
+        let inner = AacDecoder::new_with_codec_specific_data(MIME_OPUS, container_sample_spec, head.csd())?;
+        Ok(Self { inner, head })
+    }
+
+    /// The parsed identification header of the active stream.
+    pub const fn head(&self) -> &OpusHead {
+        &self.head
+    }
+
+    /// Output format reported by the codec once its first output buffer is collected.
+    pub fn output_sample_spec(&self) -> Option<AudioSampleSpec> {
+        self.inner.output_sample_spec()
+    }
+
+    pub const fn container_sample_spec(&self) -> AudioSampleSpec {
+        self.inner.container_sample_spec()
+    }
+
+    pub const fn requested_float_samples(&self) -> bool {
+        self.inner.requested_float_samples()
+    }
+
+    pub const fn is_drained(&self) -> bool {
+        self.inner.is_drained()
+    }
+
+    /// Queues one raw Opus packet with its presentation timestamp in microseconds.
+    pub fn queue(&mut self, data: &[u8], pts_us: i64) -> Result<()> {
+        self.inner.queue(data, pts_us)
+    }
+
+    /// Signals end of stream; EOS is queued on the next [`Self::drain`].
+    pub fn signal_end_of_stream(&mut self) {
+        self.inner.signal_end_of_stream();
+    }
+
+    /// Drains decoded PCM blocks. `pre_skip` samples are not removed by this method.
+    pub fn drain(&mut self) -> Result<Vec<PcmBlock>> {
+        self.inner.drain()
+    }
+
+    /// Flushes the platform codec and drops queued PCM/timestamps; the OpusHead is queued again as codec-config data.
+    pub fn flush(&mut self) -> Result<()> {
+        self.inner.flush()
+    }
+
+    /// Stops the codec explicitly and returns the NDK status.
+    pub fn release(self) -> Result<()> {
+        self.inner.release()
+    }
+
+    /// Replaces the `OpusHead` for a mid-stream configuration change. An identical header is a no-op; a changed
+    /// channel layout recreates the codec and discards queued PCM/timestamps.
+    pub fn reconfigure(&mut self, opus_head: &[u8]) -> Result<()> {
+        let head = parse_opus_head(opus_head)?;
+        let container_sample_spec = AudioSampleSpec::new(OPUS_SAMPLE_RATE, head.channel_count)?;
+        let replacement = copy_codec_specific_data(head.csd())?;
+        self.inner.reconfigure_prepared(container_sample_spec, replacement)?;
+        self.head = head;
+        Ok(())
+    }
 }

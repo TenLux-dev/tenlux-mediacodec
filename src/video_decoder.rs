@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Synchronous ByteBuffer video decoder for H.264, H.265 and VP9.
+//! Synchronous ByteBuffer video decoder for H.264, H.265, VP8, VP9 and AV1.
 //!
 //! The decoder never lets an NDK buffer guard escape its methods. `queue_frame` copies input and releases the input
 //! guard; `drain` copies each visible output picture into an owned I420 [`DecodedVideoFrame`] and releases the NDK
@@ -19,7 +19,8 @@ use crate::ffi::{
 };
 use crate::video_config::{
     Size, VideoCodec, VideoConfig, frame_nal_units, nal_unit_is_parameter_set, parse_h264_configuration,
-    parse_h265_configuration, parse_video_configuration, vp9_configuration_from_keyframe,
+    parse_h265_configuration, parse_video_configuration, vp8_configuration_from_keyframe,
+    vp9_configuration_from_keyframe,
 };
 use crate::video_pixels::{I420PlaneLayout, OutputLayout, copy_output_to_i420};
 use std::collections::VecDeque;
@@ -82,7 +83,7 @@ pub enum QueueOutcome {
     Reconfigured,
 }
 
-/// Owns a configured, started MediaCodec video decoder. It configures lazily for VP9 from the first keyframe.
+/// Owns a configured, started MediaCodec video decoder. It configures lazily for VP8 and VP9 from the first keyframe.
 pub struct VideoDecoder {
     codec: Option<Codec>,
     codec_kind: VideoCodec,
@@ -98,10 +99,10 @@ pub struct VideoDecoder {
 
 impl VideoDecoder {
     /// Creates, configures and starts the codec. H.264 and H.265 require their configuration record (or Annex-B
-    /// parameter sets); VP9 takes an empty initialization and is configured from the first keyframe passed to
-    /// [`Self::queue_frame`].
+    /// parameter sets); AV1 requires an `av1C` box; VP8 and VP9 take an empty initialization and are configured from
+    /// the first keyframe passed to [`Self::queue_frame`].
     pub fn new(codec: VideoCodec, initialization_data: &[u8]) -> Result<Self> {
-        if codec == VideoCodec::Vp9 {
+        if matches!(codec, VideoCodec::Vp8 | VideoCodec::Vp9) {
             return Ok(Self {
                 codec: None,
                 codec_kind: codec,
@@ -177,14 +178,19 @@ impl VideoDecoder {
         self.install_config(config)
     }
 
+    fn install_vp8_keyframe_config(&mut self, keyframe: &[u8]) -> Result<()> {
+        let config = vp8_configuration_from_keyframe(keyframe)?;
+        self.install_config(config)
+    }
+
     /// Rebuilds the H.264/H.265 decoder from a new configuration record, for example when the container announces
     /// one. An explicit call always creates a fresh codec (matching the original Ladybird backend), clears frames and
     /// pending timestamps from the old stream, and queues the new CSD before the next frame. The result is `true`
     /// when the codec was replaced; an error from codec creation leaves the old codec untouched.
     pub fn reconfigure(&mut self, initialization_data: &[u8]) -> Result<bool> {
-        if self.codec_kind == VideoCodec::Vp9 {
+        if matches!(self.codec_kind, VideoCodec::Vp8 | VideoCodec::Vp9) {
             return Err(MediaCodecError::invalid(
-                "VP9 has no explicit configuration record to reconfigure from",
+                "VP8 and VP9 are configured lazily and have no explicit configuration record to reconfigure from",
             ));
         }
         let config = parse_video_configuration(self.codec_kind, initialization_data)?;
@@ -227,8 +233,8 @@ impl VideoDecoder {
     }
 
     /// Queues one coded access unit for the presentation timestamp in microseconds. H.264/H.265 access units are
-    /// split into NAL units (some MediaTek decoders require that); VP9 is submitted whole. `keyframe` is supplied by
-    /// the container and drives the keyframe flag and CSD resubmission.
+    /// split into NAL units (some MediaTek decoders require that); VP8/VP9/AV1 are submitted whole. `keyframe` is
+    /// supplied by the container and drives the keyframe flag and CSD resubmission.
     ///
     /// If a H.264/H.265 keyframe carries a complete SPS+PPS (and VPS for H.265) whose decoding configuration differs
     /// from the active one, the codec is transparently rebuilt before this access unit is queued. Use
@@ -246,12 +252,14 @@ impl VideoDecoder {
             ));
         }
         if self.codec.is_none() {
-            if self.codec_kind == VideoCodec::Vp9 {
-                self.install_vp9_keyframe_config(data)?;
-            } else {
-                return Err(MediaCodecError::invalid(
-                    "MediaCodec video decoder has no configuration",
-                ));
+            match self.codec_kind {
+                VideoCodec::Vp9 => self.install_vp9_keyframe_config(data)?,
+                VideoCodec::Vp8 => self.install_vp8_keyframe_config(data)?,
+                _ => {
+                    return Err(MediaCodecError::invalid(
+                        "MediaCodec video decoder has no configuration",
+                    ));
+                }
             }
         }
         let nal_unit_length_size = self
@@ -262,7 +270,7 @@ impl VideoDecoder {
         let nal_units = frame_nal_units(self.codec_kind, data, nal_unit_length_size)?;
         let mut outcome = QueueOutcome::Queued;
         if keyframe
-            && self.codec_kind != VideoCodec::Vp9
+            && !matches!(self.codec_kind, VideoCodec::Vp8 | VideoCodec::Vp9)
             && nal_units
                 .iter()
                 .any(|nal_unit| nal_unit_is_parameter_set(self.codec_kind, nal_unit))
@@ -292,7 +300,7 @@ impl VideoDecoder {
             self.resubmit_csd = false;
         }
         let presentation_time_us = u64::try_from(pts_us).unwrap_or(0);
-        if self.codec_kind == VideoCodec::Vp9 {
+        if matches!(self.codec_kind, VideoCodec::Vp8 | VideoCodec::Vp9) {
             let flags = if keyframe { BUFFER_FLAG_KEY_FRAME } else { 0 };
             self.queue_input_buffer(data, presentation_time_us, flags)?;
         } else {
@@ -563,6 +571,38 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.category(), ErrorCategory::NotImplemented);
+    }
+
+    #[test]
+    fn lazy_vp8_and_vp9_construction_succeeds_on_host_and_only_ndk_creation_fails() {
+        // A minimal VP8 keyframe: keyframe tag, start code, 320x240.
+        const VP8_KEYFRAME: [u8; 10] = [0xF0, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00];
+        // The VP9 keyframe used by the parser tests.
+        const VP9_KEYFRAME: [u8; 16] = [
+            0x82, 0x49, 0x83, 0x42, 0x00, 0x35, 0x50, 0x1d, 0xf6, 0x12, 0x38, 0x24, 0x1c, 0x18, 0xb8, 0x10,
+        ];
+        const VP8_INTERFRAME: [u8; 10] = [0xF1, 0x00, 0x00, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00];
+        // Not a keyframe: parse_single_vp9_header's show-existing/interframe bits reject it for lazy setup.
+        const VP9_INTERFRAME: [u8; 3] = [0x49, 0x83, 0x42];
+
+        for (codec, keyframe, interframe) in [
+            (VideoCodec::Vp8, &VP8_KEYFRAME[..], &VP8_INTERFRAME[..]),
+            (VideoCodec::Vp9, &VP9_KEYFRAME[..], &VP9_INTERFRAME[..]),
+        ] {
+            // No configuration record is parsed and no NDK codec is created during `new`.
+            let mut decoder = VideoDecoder::new(codec, &[]).expect("lazy construction is accepted");
+            // The first keyframe is parsed and installs a config; only the NDK call itself fails on this host.
+            let error = decoder.queue_frame(keyframe, 0, true).unwrap_err();
+            assert_eq!(error.category(), ErrorCategory::NotImplemented);
+
+            let mut decoder = VideoDecoder::new(codec, &[]).expect("lazy construction is accepted");
+            let error = decoder.queue_frame(interframe, 0, false).unwrap_err();
+            assert_eq!(error.category(), ErrorCategory::NeedsResubmission);
+
+            let mut decoder = VideoDecoder::new(codec, &[]).expect("lazy construction is accepted");
+            let error = decoder.reconfigure(&[]).unwrap_err();
+            assert_eq!(error.category(), ErrorCategory::Invalid);
+        }
     }
 
     #[test]
