@@ -7,9 +7,14 @@
 
 //! Synchronous ByteBuffer AAC (`audio/mp4a-latm`) and Opus (`audio/opus`) decoders.
 //!
-//! The decoder asks the platform for float PCM first and, if the configuration is refused, creates a fresh codec
-//! configured for 16-bit PCM. The actual output format is always read back from the codec: some MediaTek decoders
-//! accept the float request but emit 16-bit samples and omit `pcm-encoding`. Output is copied into owned planar-f32
+//! `AacDecoder` doubles as the shared synchronous audio engine: FLAC, MP3 and AMR decoders from
+//! [`crate::audio_formats`] drive the same codec lifecycle and PCM pipeline (with zero, one or three codec-specific
+//! buffers, and with or without the float-first attempt).
+//!
+//! Where float output is supported (AAC, Opus, FLAC), the decoder asks the platform for float PCM first and, if the
+//! configuration is refused, creates a fresh codec configured for 16-bit PCM. PCM16-only codecs (MP3, AMR) never
+//! request float. The actual output format is always read back from the codec: some MediaTek decoders accept the
+//! float request but emit 16-bit samples and omit `pcm-encoding`. Output is copied into owned planar-f32
 //! [`PcmBlock`]s and every NDK guard is released before returning.
 
 use crate::audio_pcm::{AudioSampleSpec, AudioTimeline, ENCODING_PCM_FLOAT, PcmBlock, PcmBuffer, PcmEncoding};
@@ -43,6 +48,9 @@ pub struct AacDecoder {
     container_sample_spec: AudioSampleSpec,
     codec_specific_data: Vec<Vec<u8>>,
     requested_float_samples: bool,
+    /// Whether the codec supports float PCM output and should be asked for it first. AAC, Opus and FLAC do; the
+    /// AOSP MP3 and AMR soft decoders only produce 16-bit PCM, so those never make a float attempt.
+    try_float_samples: bool,
     codec_specific_data_should_be_resubmitted: bool,
     output_sample_spec: Option<AudioSampleSpec>,
     pcm: PcmBuffer,
@@ -122,18 +130,35 @@ impl AacDecoder {
         )
     }
 
-    fn new_with_codec_specific_data_buffers(
+    pub(crate) fn new_with_codec_specific_data_buffers(
         mime: &'static str,
         container_sample_spec: AudioSampleSpec,
         codec_specific_data: &[&[u8]],
     ) -> Result<Self> {
         let codec_specific_data = copy_codec_specific_data_buffers(codec_specific_data)?;
+        Self::new_with_prepared(mime, container_sample_spec, codec_specific_data, true)
+    }
+
+    /// Creates a CSD-less, 16-bit-PCM-only audio decoder (MP3, AMR-NB, AMR-WB). MediaCodec is configured with
+    /// `mime`, `sample-rate` and `channel-count` only: no `csd-*`, no `pcm-encoding`. The platform never receives
+    /// a float request for these codecs.
+    pub(crate) fn new_csd_less_pcm16(mime: &'static str, container_sample_spec: AudioSampleSpec) -> Result<Self> {
+        Self::new_with_prepared(mime, container_sample_spec, Vec::new(), false)
+    }
+
+    fn new_with_prepared(
+        mime: &'static str,
+        container_sample_spec: AudioSampleSpec,
+        codec_specific_data: Vec<Vec<u8>>,
+        try_float_samples: bool,
+    ) -> Result<Self> {
         let mut decoder = Self {
             codec: None,
             mime,
             container_sample_spec,
             codec_specific_data,
             requested_float_samples: false,
+            try_float_samples,
             codec_specific_data_should_be_resubmitted: false,
             output_sample_spec: None,
             pcm: PcmBuffer::new(),
@@ -186,7 +211,7 @@ impl AacDecoder {
         self.reconfigure_prepared(self.container_sample_spec, vec![replacement])
     }
 
-    fn reconfigure_prepared(
+    pub(crate) fn reconfigure_prepared(
         &mut self,
         container_sample_spec: AudioSampleSpec,
         replacement: Vec<Vec<u8>>,
@@ -205,23 +230,29 @@ impl AacDecoder {
         // A configured codec cannot be reconfigured. The float attempt owns its codec, so a refused request can be
         // retried from scratch with a 16-bit configuration.
         self.codec = None;
-        match self.start_new_codec(true) {
-            Ok(codec) => {
-                self.codec = Some(codec);
-                self.requested_float_samples = true;
-                Ok(())
-            }
-            Err(_) => {
-                let codec = self.start_new_codec(false)?;
-                self.codec = Some(codec);
-                self.requested_float_samples = false;
-                eprintln!(
-                    "tenlux-mediacodec: {} decoder refused float PCM; using 16-bit PCM",
-                    self.mime
-                );
-                Ok(())
+        if self.try_float_samples {
+            match self.start_new_codec(true) {
+                Ok(codec) => {
+                    self.codec = Some(codec);
+                    self.requested_float_samples = true;
+                    return Ok(());
+                }
+                Err(_) => {
+                    let codec = self.start_new_codec(false)?;
+                    self.codec = Some(codec);
+                    self.requested_float_samples = false;
+                    eprintln!(
+                        "tenlux-mediacodec: {} decoder refused float PCM; using 16-bit PCM",
+                        self.mime
+                    );
+                    return Ok(());
+                }
             }
         }
+        let codec = self.start_new_codec(false)?;
+        self.codec = Some(codec);
+        self.requested_float_samples = false;
+        Ok(())
     }
 
     /// Configures the AAC decoder with its AudioSpecificConfig, requests float output, and starts it.

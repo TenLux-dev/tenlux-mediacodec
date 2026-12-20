@@ -1,5 +1,90 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **FLAC (`audio/flac`)** — `FlacStreamInfo`/`parse_flac_stream_info` parse a 34-byte STREAMINFO payload;
+  `parse_flac_configuration` parses a `fLaC` metadata stream (first block must be STREAMINFO type 0 with length
+  34; further metadata blocks are allowed) and `parse_flac_codec_private` also accepts a bare 34-byte STREAMINFO
+  (MP4 `dfLa` / `CodecPrivate` without the `fLaC` marker). `FlacStreamInfo::csd_0`/`FlacConfiguration::csd_0`
+  always build the canonical **42-byte** `csd-0`: `66 4C 61 43` (`fLaC`) + `80 00 00 22` (last block, type 0,
+  length 34) + the 34-byte STREAMINFO — not the bare 34 bytes. Validation: non-zero maximum block size, sample
+  rate 1..=655350 Hz (20-bit field), channels 1..=8, bits per sample in {8, 16, 24, 32}; malformed/truncated
+  input is `Corrupted`. `flac_media_format_description`/`flac_media_format` expose `sample-rate`,
+  `channel-count`, `csd-0` and optional float `pcm-encoding` (AOSP `C2SoftFlacDec` supports PCM16 default and
+  float). `flac_frame_has_sync` checks raw frame sync; `FlacDecoder` (`new`, `from_codec_private`,
+  `from_configuration`, `queue`, `drain`, `signal_end_of_stream`, `flush`, `release`, `reconfigure`,
+  `configuration`, `output_sample_spec`, …) reuses the shared audio engine, requests float first with a 16-bit
+  fallback, and queues one raw FLAC frame per call.
+- **MP3 (`audio/mpeg`)** — `MpegAudioVersion` (MPEG-1/2/2.5), `MpegAudioLayer` (I/II/III), `Mp3FrameHeader` and
+  `mp3_frame_header` parse sync, version, layer, protection/CRC bit, bitrate (all five MPEG bitrate tables),
+  sample rate, padding and channel mode, and compute the frame length and samples per frame (384/1152/576).
+  `parse_mp3_frame` requires exactly one whole frame (truncated frames, trailing bytes and two frames in one
+  buffer are `Corrupted`; free-format bitrate index 0 is `NotImplemented`; reserved version/layer/bitrate-index
+  15/sample-rate-index 3 are `Corrupted`; ID3v2 input is `NotImplemented`). `mp3_media_format_description`/
+  `mp3_media_format` set only `mime`, `sample-rate` and `channel-count` from the first frame header — **no CSD**
+  and no `pcm-encoding`. `Mp3Decoder` (`new`, `queue`, `drain`, `signal_end_of_stream`, `flush`, `release`,
+  `reconfigure`, `output_sample_spec`, …) configures without codec-specific data and never requests float
+  (AOSP's soft MP3 decoder is PCM16-only). Input is whole MPEG audio frames with headers; ID3v1/v2, APE tags,
+  junk before sync and container framing are not handled. AOSP's 529-sample soft-decoder delay is handled by
+  the platform decoder itself; this crate adds no gapless trimming.
+- **AMR-NB (`audio/3gpp`) and AMR-WB (`audio/amr-wb`)** — `AmrVariant` (Narrowband: 8000 Hz mono, 160
+  samples/frame; Wideband: 16000 Hz mono, 320 samples/frame; both 20 ms, MIME `audio/3gpp`/`audio/amr-wb`,
+  file magic `#!AMR\n`/`#!AMR-WB\n`). `amr_frame_size` returns the storage-format total frame size from the ToC
+  byte (`FM = (toc >> 3) & 0x0F`) using the AOSP `C2SoftAmrDec.cpp` tables + 1: NB 13, 14, 16, 18, 20, 21, 27,
+  32 for speech modes 0..=7, SID-type modes 8..=11 = 6, 7, 6, 6 and no-data mode 15 = 1 (12..=14 reserved);
+  WB 18, 24, 33, 37, 41, 47, 51, 59, 61 for modes 0..=8, SID mode 9 = 6, speech-lost mode 14 = 1, no-data mode
+  15 = 1 (10..=13 reserved). `parse_amr_frame` exposes `frame_type`, `quality_bit`, `frame_size`,
+  `samples_per_frame` and `duration_us`, requires exactly one whole frame, rejects reserved modes, truncated
+  frames, trailing bytes and the file magic as `Corrupted`. `amr_media_format_description`/`amr_media_format`
+  set only `mime`, `sample-rate` and `channel-count` — **no CSD**, no `pcm-encoding`. `AmrDecoder` (`new`,
+  `variant`, `queue`, `drain`, `signal_end_of_stream`, `flush`, `release`, …) never requests float and queues
+  one storage-format frame (one-byte ToC + speech bits, without file magic or 3GP/ISOBMFF framing) per call.
+- **`AudioCodec`** — enum `Aac`, `Opus`, `Flac`, `Mp3`, `AmrNb`, `AmrWb` with `ALL`, `mime()`, `from_mime()` and
+  `is_available()` (delegates to the existing `decoder_is_available(mime)` gate; positive-only cache unchanged).
+  New public MIME constants `MIME_FLAC`, `MIME_MP3`, `MIME_AMR_NB`, `MIME_AMR_WB`; `FlacMediaFormatSpec`,
+  `Mp3MediaFormatSpec`, `AmrMediaFormatSpec` are NDK-independent and host-testable. All new helpers and decoders
+  are re-exported from the crate root.
+- **Host tests** — 11 new tests (46 → **57 passed, 0 failed**): canonical 42-byte FLAC CSD and exact bytes,
+  `fLaC` stream with extra metadata vs bare STREAMINFO, boundary rates/channels/bits, bad magic/truncation/block
+  headers/invalid fields; FLAC frame-sync helper; MP3 header vectors for MPEG-1 Layer I/II/III, MPEG-2 Layer
+  I/II/III and MPEG-2.5 Layer III (padding, CRC, mono/stereo), rejection of bad sync/reserved/free-format/ID3/
+  truncation/trailing/multi-frame input; every AMR-NB and AMR-WB mode size, reserved modes, SID/no-data/
+  speech-lost one-byte frames, quality bit, file-magic/truncation/trailing rejection; `AudioCodec` MIME
+  round-trip and host availability gates (`false`, and negatives are not cached). `FlacDecoder::new`/
+  `from_codec_private`, `Mp3Decoder::new` and `AmrDecoder::new` validate input first and then fail on a host
+  only at the NDK boundary with `NotImplemented`. Existing 46 AAC/Opus/video/PCM tests unchanged and green.
+
+### Changed
+- **Shared audio engine** — `AacDecoder` (still exported; `AudioDecoder` remains its alias) now also backs
+  `FlacDecoder`, `Mp3Decoder` and `AmrDecoder`: there are `pub(crate)` constructors for CSD-less PCM16-only
+  codecs (zero `csd-*`, no `pcm-encoding`, no float attempt) and the prepared-reconfigure path is shared. AAC
+  still sends only `csd-0` = AudioSpecificConfig; Opus still sends `csd-0` = full `OpusHead`, `csd-1` = codec
+  delay ns, `csd-2` = seek pre-roll ns; both keep the float-first/16-bit-fallback behaviour. No existing public
+  signature changed.
+- **Docs** — README gained an audio-codec table (MIME, API, CSD, input per `queue` call, output), FLAC/MP3/AMR
+  sections, examples and honest limits; header/test count updated to 57. Cargo description mentions the new
+  audio codecs. Version stays `0.2.0-alpha.3` (not bumped, not published).
+
+### Limits / not claimed
+- **No physical-device testing** of FLAC, MP3, AMR-NB or AMR-WB: host tests and `cargo check --lib --target
+  aarch64-linux-android` only. Moto was not touched; `dumpsys` availability from the M0 inventory is not a
+  decode test. On Moto G60s, MP3 may be served by vendor `OMX.MTK.AUDIO.DECODER.MP3` (rank 6) rather than AOSP
+  `c2.android.mp3.decoder` (rank 8), whose gapless/529-sample behaviour may differ.
+- **FLAC**: only canonical `csd-0` = `fLaC` + STREAMINFO is emitted (other metadata blocks in an input `fLaC`
+  stream are not copied); raw FLAC frames only (no Ogg pages, no demuxer); one frame per buffer; PCM16/float
+  per AOSP (`pcm-encoding` float only when requested; no other encodings); MD5 is not verified.
+- **MP3**: no ID3v1/v2 or APE tag handling, no junk skipping, no container demuxing; one whole MPEG audio frame
+  per buffer; free-format bitrate unsupported (`NotImplemented`); PCM16 only; Layer I/II headers are parsed
+  and unit-tested but device decoding was not tested (Layer III is the intended path). AOSP soft handles the
+  529-sample delay itself; the crate does no extra gapless trimming and does not compensate vendor decoders.
+- **AMR**: frames only (ToC + speech bits; no `#!AMR`/`#!AMR-WB` file magic, no 3GP/ISOBMFF framing); one frame
+  per buffer; reserved frame types rejected; PCM16 only; WB output on AOSP is 14-bit (2 LSB cleared) and
+  SID/speech-lost/no-data produce silence on AOSP, neither verified on a device.
+- **Vorbis (`audio/vorbis`) is not implemented** in this change (AOSP Codec2 expects an undocumented 4-byte
+  `numPageFrames` trailer in every buffer; out of scope here). Existing alpha.3 limits for AAC/Opus/VP8/AV1/H.264/
+  H.265/VP9 are unchanged.
+
 ## [0.2.0-alpha.3] — 2026-12-21
 
 ### Fixed

@@ -2,7 +2,7 @@
 
 Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec decoding** over the NDK ByteBuffer API.
 
-> **Status: alpha.** The pure Rust core is covered by host tests (46) and the Android target compiles, but this
+> **Status: alpha.** The pure Rust core is covered by host tests (57) and the Android target compiles, but this
 > release has not yet been validated on a physical device. Pin an exact version and expect API changes.
 
 > AV1 (`video/av01`, `av1C` CSD), Opus (`audio/opus`, `csd-0` = full `OpusHead`, `csd-1` = codec delay/pre-skip
@@ -10,6 +10,11 @@ Engine-agnostic Rust bindings and helpers for **synchronous Android MediaCodec d
 > through MediaCodec when the platform has a decoder;
 > `decoder_is_available` is the availability gate and host stubs return clear `NotImplemented` errors (the FFmpeg
 > fallback stays engine-side, not in this crate).
+>
+> FLAC (`audio/flac`, canonical 42-byte `fLaC` + STREAMINFO `csd-0`), MP3 (`audio/mpeg`, CSD-less MPEG audio
+> frames) and AMR-NB/AMR-WB (`audio/3gpp`, `audio/amr-wb`, CSD-less storage-format ToC frames) have parsers,
+> `MediaFormat` descriptions and high-level decoders too. They share the AAC/Opus PCM pipeline and the same
+> `decoder_is_available(mime)` gate. Device decoding of the new formats has not been tested yet.
 
 The crate is self-contained: it does not depend on Ladybird, `libmedia_rust`, `libgfx_rust`, `ak`, or any other media
 engine. On Android its only external dependency is [`ndk-sys`](https://crates.io/crates/ndk-sys) with the `media`
@@ -50,6 +55,35 @@ feature. On other targets the same public API compiles, codec constructors retur
   OpusHead input rate is informational), `channel-count` comes from the header. Mapping families above 1 and
   OpusHead versions other than 1 return `NotImplemented`. The decoder shares AAC's owned planar-f32 PCM pipeline and
   float-to-16-bit fallback.
+- **FLAC decoding** — `FlacDecoder` drives `audio/flac`. `FlacStreamInfo`/`parse_flac_stream_info` parse a 34-byte
+  STREAMINFO payload; `parse_flac_configuration` accepts a `fLaC` metadata stream (the first block must be
+  STREAMINFO; further metadata blocks are allowed) and `parse_flac_codec_private` also accepts a bare 34-byte
+  STREAMINFO (`dfLa` in MP4, or `CodecPrivate` without the `fLaC` marker). `FlacStreamInfo::csd_0` always builds
+  the canonical **42-byte** `csd-0`: ASCII `fLaC`, the metadata block header `80 00 00 22` (last block, type 0,
+  length 34) and the 34-byte STREAMINFO — never the bare STREAMINFO. STREAMINFO fields are validated (maximum
+  block size non-zero, sample rate 1..=655350 Hz, 1..=8 channels, bits per sample 8/16/24/32). `FlacDecoder`
+  sets `sample-rate`/`channel-count` from STREAMINFO, requests float PCM first and falls back to 16-bit PCM if
+  the platform refuses; AOSP's `C2SoftFlacDec` supports PCM16 and float. Each queued buffer is one raw FLAC
+  audio frame (frame sync, no `fLaC` metadata and no Ogg pages).
+- **MP3 decoding** — `Mp3Decoder` drives `audio/mpeg` with no codec-specific data (`mp3_media_format` never calls
+  `set_csd`). `mp3_frame_header` parses the 4-byte MPEG audio header (sync word, MPEG-1/2/2.5, Layer I/II/III,
+  bitrate table, sample rate, padding, channel mode, CRC flag) and computes the frame length and samples per
+  frame; `parse_mp3_frame` additionally requires exactly one whole frame. `sample-rate` and `channel-count` are
+  taken from the first frame header; AOSP's soft decoder can update them from the first frame and reports
+  `OutputFormatChanged`. The input is whole MPEG audio frames with their headers; ID3v1/v2, APE tags, junk before
+  the sync word and container framing are not handled or skipped. MP3 is decoded as 16-bit PCM only (float is
+  never requested from AOSP's soft decoder).
+- **AMR-NB / AMR-WB decoding** — `AmrDecoder` drives `audio/3gpp` (8000 Hz mono) and `audio/amr-wb` (16000 Hz
+  mono) with no codec-specific data. The input is one storage-format AMR frame per call: the one-byte ToC
+  (`FM = (toc >> 3) & 0x0F`) followed by the packed speech bits. `amr_frame_size` returns the table-derived
+  total frame size (AOSP `C2SoftAmrDec.cpp` sizes + 1 for the ToC), `parse_amr_frame` requires exactly one whole
+  frame and exposes the ToC fields. The `#!AMR\n` / `#!AMR-WB\n` file magic and 3GP/ISOBMFF length framing must
+  be stripped by the demuxer and are rejected. Each frame is 20 ms: 160 PCM samples for NB, 320 for WB. AMR is
+  decoded as 16-bit PCM only (float is never requested).
+- **Audio codec helpers** — `AudioCodec` enumerates AAC, Opus, FLAC, MP3, AMR-NB and AMR-WB with `mime()`,
+  `from_mime()` and `is_available()` (a thin wrapper over `decoder_is_available`). `FlacMediaFormatSpec`,
+  `Mp3MediaFormatSpec` and `AmrMediaFormatSpec` expose the exact NDK-independent `MediaFormat` values
+  (MIME, sample rate, channel count, `csd-0`/`pcm-encoding` where applicable) for host tests.
 - **PCM output** — converts interleaved 16-bit or float PCM to owned planar `f32` blocks with presentation
   timestamps. Partial sample frames are preserved across buffers. The buffer is a front-consumed `VecDeque<u8>`,
   not a `Vec` shifted with `Vec::drain(..offset)` in the hot path.
@@ -62,18 +96,46 @@ feature. On other targets the same public API compiles, codec constructors retur
   rebuilds the AAC codec for a new AudioSpecificConfig; `OpusDecoder::reconfigure` does the same for a new OpusHead.
   Old frames/PCM/timestamps from the old configuration are discarded, and the old codec is stopped/deleted by RAII.
   The in-band video path and AAC/Opus reconfiguration are no-ops for an identical configuration; an explicit
-  `VideoDecoder::reconfigure` always rebuilds, like the original backend.
+  `FlacDecoder::reconfigure` accepts new FLAC metadata, and `Mp3Decoder::reconfigure` accepts a first frame
+  header with the new sample rate/channel count (AMR has no CSD and a fixed format). `VideoDecoder::reconfigure`
+  always rebuilds, like the original backend.
+
+## Audio codecs
+
+| Codec | Android MIME | High-level API | Codec-specific data | Input per `queue` call | Output |
+|---|---|---|---|---|---|
+| AAC | `audio/mp4a-latm` | `AacDecoder` | `csd-0` = AudioSpecificConfig | raw AAC access unit (no ADTS) | float requested, 16-bit PCM fallback; planar f32 |
+| Opus | `audio/opus` | `OpusDecoder` | `csd-0` = full `OpusHead`; `csd-1` = codec delay in ns; `csd-2` = seek pre-roll in ns | raw Opus packet (no Ogg) | always 48 kHz; float requested, 16-bit PCM fallback; planar f32 |
+| FLAC | `audio/flac` | `FlacDecoder` | `csd-0` = canonical 42-byte `fLaC` + STREAMINFO block | one raw FLAC frame (frame sync; no `fLaC` metadata, no Ogg) | STREAMINFO sample rate/channels; float requested, 16-bit PCM fallback; planar f32 |
+| MP3 | `audio/mpeg` | `Mp3Decoder` | none | exactly one whole MPEG audio frame including its header (no ID3/APE tags) | PCM16 only (float never requested); planar f32 |
+| AMR-NB | `audio/3gpp` | `AmrDecoder::new(AmrVariant::Narrowband)` | none | one storage-format frame: 1-byte ToC + speech bits (no `#!AMR`, no 3GP framing) | 8000 Hz mono, 160 samples per frame; PCM16 only; planar f32 |
+| AMR-WB | `audio/amr-wb` | `AmrDecoder::new(AmrVariant::Wideband)` | none | one storage-format frame: 1-byte ToC + speech bits (no `#!AMR-WB`, no 3GP framing) | 16000 Hz mono, 320 samples per frame; PCM16 only; planar f32 |
+
+`Vorbis` (`audio/vorbis`) is **not** implemented here. AOSP and the Moto G60s codec list do advertise
+`c2.android.vorbis.decoder`, but AOSP's Codec2 Vorbis decoder expects an extra 4-byte `numPageFrames` trailer in
+every audio buffer that is not part of the documented MediaCodec contract; until that is designed and
+device-tested it is out of scope. Availability for every row is `decoder_is_available(mime)` (or
+`AudioCodec::is_available()`); only positive probe results are cached. The M0 inventory (`dumpsys media.player`
+on Moto G60s, SDK 31) found AOSP `c2.android.*` decoders advertised for all six MIME types above; MP3 is also
+advertised by vendor `OMX.MTK.AUDIO.DECODER.MP3` with a better rank (6 vs 8), so on that device the platform may
+pick the vendor MP3 decoder. Being advertised in `dumpsys` is not a decode test.
 
 ## What it does not do
 
 - No encoders, no Surface/`ImageReader`/zero-copy rendering, no async callback mode.
 - No DRM, `MediaDrm`, CryptoInfo or secure buffers.
-- No MP3, Vorbis, FLAC or other audio codecs beyond AAC and Opus. AAC input is a raw access unit plus an
-  AudioSpecificConfig (ADTS framing is not parsed here). Opus input is raw Opus packets plus the raw `OpusHead`
-  packet: Ogg/WebM demuxing is not part of this crate, ISOBMFF `dOps` (a different layout) must be converted to
-  `OpusHead` by the caller, and mapping families above 1 are rejected with `NotImplemented`. The codec delay is
-  signalled through `csd-1` as the Android table requires; decoders that ignore `csd-1` (or use a different pre-skip
-  convention) are not compensated by this crate.
+- No Vorbis (`audio/vorbis`). AAC input is a raw access unit plus an AudioSpecificConfig (ADTS framing is not
+  parsed here). Opus input is raw Opus packets plus the raw `OpusHead` packet: Ogg/WebM demuxing is not part of
+  this crate, ISOBMFF `dOps` (a different layout) must be converted to `OpusHead` by the caller, and mapping
+  families above 1 are rejected with `NotImplemented`. The codec delay is signalled through `csd-1` as the
+  Android table requires; decoders that ignore `csd-1` (or use a different pre-skip convention) are not
+  compensated by this crate.
+- No container demuxers or tag parsers: MP3 input must already be clean, whole MPEG audio frames (ID3v1/v2, APE
+  tags, junk before the sync word and container framing are not stripped; ID3v2 input returns `NotImplemented`,
+  other non-frame input `Corrupted`). FLAC input is the `fLaC` metadata stream or a bare STREAMINFO for
+  `csd-0`, plus raw FLAC frames; Ogg pages and other FLAC metadata blocks are not forwarded or decoded by this
+  crate. AMR input is storage-format frames without the `#!AMR`/`#!AMR-WB` file magic or 3GP/ISOBMFF framing.
+  Demuxing belongs to the caller/engine.
 - No 10-bit, 4:2:2 or 4:4:4 video, and no RGB output. AV1 support is the 8-bit 4:2:0 `av1C` parser/CSD builder plus
   the lazy-size decode path only; 10-bit AV1 is rejected with `NotImplemented`. H.265 Main 10 and other unsupported
   profiles are rejected with `NotImplemented`.
@@ -85,9 +147,29 @@ feature. On other targets the same public API compiles, codec constructors retur
   MediaCodec decodes from the bitstream are handled here.
 - Alpha simplifications: video output has no reference-only intent tracking and no frame pool (each frame allocates
   its own I420 `Vec`). Missing platform decoders are probed on each call, while successful probes are cached.
+- FLAC limits: STREAMINFO sample rate 1..655350 Hz, 1..8 channels, bits per sample 8/16/24/32 (other values are
+  `Corrupted`). Only the canonical `fLaC` + STREAMINFO `csd-0` is emitted; VORBIS_COMMENT/PADDING/PICTURE blocks
+  in an input `fLaC` stream are not copied. The crate does not verify FLAC MD5 signatures (AOSP disables MD5
+  checking too). PCM16 or float only, per AOSP `C2SoftFlacDec`; 8/24/32-bit streams are converted by the
+  platform decoder to the requested output encoding, which was not measured on a device. One raw frame per
+  input buffer (AOSP soft does not support several FLAC frames in one buffer).
+- MP3 limits: header parsing covers MPEG-1, MPEG-2 and MPEG-2.5 Layer I/II/III; free-format bitrate frames
+  (bitrate index 0) return `NotImplemented`; reserved fields return `Corrupted`. One whole frame per input
+  buffer (a buffer with two frames or trailing bytes is rejected). AOSP's soft MP3 decoder subtracts its
+  529-sample output delay from the first decoded output and appends 529 zero samples at end of stream itself;
+  this crate does no extra gapless trimming and does not compensate vendor decoders (the Moto G60s vendor MP3
+  decoder may behave differently). Layer I/II decoding was not device-tested; ordinary Layer III frames are the
+  target.
+- AMR limits: one storage-format frame per input buffer; no file magic, no 3GP/ISOBMFF framing. NB accepts frame
+  types 0..=11 and 15 (no data); WB accepts 0..=9, 14 (speech lost) and 15 (no data); reserved types (NB 12..=14,
+  WB 10..=13) return `Corrupted`, as do truncated frames, trailing bytes after a frame and the file magic. On
+  AOSP, SID/speech-lost/no-data frames produce silence, and WB output has its two least-significant bits
+  cleared (14-bit output); neither was verified on a device. 160/320 samples per 20 ms frame, mono.
 - Not tested on a device in this change (host tests and the aarch64 Android compile check only). Vendor decoder
   quirks beyond those inherited from Ladybird's reviewed implementation may still surface; in particular the
-  VP8/AV1 lazy paths and Opus `OpusHead`/three-buffer CSD/decode loop have no physical-device validation yet.
+  VP8/AV1 lazy paths, Opus `OpusHead`/three-buffer CSD/decode loop, and the new FLAC/MP3/AMR decoders have no
+  physical-device validation yet. FLAC/MP3/AMR availability on the Moto G60s is known only from the `dumpsys`
+  inventory, not from actual decoding.
 
 ## Supported platform
 
@@ -102,7 +184,7 @@ feature. On other targets the same public API compiles, codec constructors retur
 From this directory:
 
 ```sh
-# Host: 46 tests (32 from 0.1.0 + 6 av1C/OpusHead + 7 VP8/Opus alpha.2 tests + 1 Opus CSD test), clippy clean.
+# Host: 57 tests (46 from alpha.3 + 11 FLAC/MP3/AMR/AudioCodec tests), clippy clean.
 cargo check --all-targets
 cargo test --lib
 cargo clippy --lib -- -D warnings
@@ -125,7 +207,9 @@ A complete compilable example is in [`examples/android_sync_decode.rs`](examples
 demuxer-provided bytes (the placeholders must be replaced with real avcC/AudioSpecificConfig and access units):
 
 ```rust
-use tenlux_mediacodec::{AacDecoder, OpusDecoder, Result, VideoCodec, VideoDecoder};
+use tenlux_mediacodec::{
+    AacDecoder, AmrDecoder, AmrVariant, FlacDecoder, Mp3Decoder, OpusDecoder, Result, VideoCodec, VideoDecoder,
+};
 
 fn decode_h264(avcc: &[u8], access_units: &[(i64, bool, Vec<u8>)]) -> Result<()> {
     // `avcc` is the AVCDecoderConfigurationRecord (the contents of the mp4 `avcC` box).
@@ -161,6 +245,50 @@ fn decode_opus(opus_head: &[u8], packets: &[(i64, Vec<u8>)]) -> Result<()> {
     let mut decoder = OpusDecoder::new(opus_head)?;
     for (pts_us, packet) in packets {
         decoder.queue(packet, *pts_us)?;
+        for block in decoder.drain()? {
+            let _planar: &[Vec<f32>] = block.channels();
+        }
+    }
+    decoder.signal_end_of_stream();
+    let _last = decoder.drain()?;
+    decoder.release()
+}
+
+fn decode_flac(flac_metadata: &[u8], frames: &[(i64, Vec<u8>)]) -> Result<()> {
+    // `flac_metadata`: "fLaC" + STREAMINFO (further metadata allowed), or a bare 34-byte STREAMINFO (MP4 dfLa).
+    let mut decoder = FlacDecoder::from_codec_private(flac_metadata)?;
+    for (pts_us, frame) in frames {
+        // One raw FLAC audio frame per call: no fLaC metadata, no Ogg page.
+        decoder.queue(frame, *pts_us)?;
+        for block in decoder.drain()? {
+            let _planar: &[Vec<f32>] = block.channels();
+        }
+    }
+    decoder.signal_end_of_stream();
+    let _last = decoder.drain()?;
+    decoder.release()
+}
+
+fn decode_mp3(first_frame: &[u8], frames: &[(i64, Vec<u8>)]) -> Result<()> {
+    // Sample rate and channel count come from the first frame header; every item is one whole MPEG audio frame,
+    // with tags/junk already stripped by the demuxer.
+    let mut decoder = Mp3Decoder::new(first_frame)?;
+    for (pts_us, frame) in frames {
+        decoder.queue(frame, *pts_us)?;
+        for block in decoder.drain()? {
+            let _planar: &[Vec<f32>] = block.channels();
+        }
+    }
+    decoder.signal_end_of_stream();
+    let _last = decoder.drain()?;
+    decoder.release()
+}
+
+fn decode_amr(variant: AmrVariant, frames: &[(i64, Vec<u8>)]) -> Result<()> {
+    // `frames`: one storage-format AMR frame (ToC + speech bits) each; no "#!AMR\n"/"#!AMR-WB\n" file magic.
+    let mut decoder = AmrDecoder::new(variant)?;
+    for (pts_us, frame) in frames {
+        decoder.queue(frame, *pts_us)?;
         for block in decoder.drain()? {
             let _planar: &[Vec<f32>] = block.channels();
         }

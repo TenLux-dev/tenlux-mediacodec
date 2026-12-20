@@ -14,6 +14,9 @@
 //! * [`audio_decoder::AacDecoder`] — AAC (LC/SBR/PS as supported by the platform) into owned planar f32 blocks;
 //! * [`audio_decoder::OpusDecoder`] — `audio/opus` raw packets with the three Opus CSD buffers (`csd-0` =
 //!   `OpusHead`, `csd-1` = codec delay in ns, `csd-2` = seek pre-roll in ns);
+//! * [`audio_formats`] — FLAC (`audio/flac`, canonical 42-byte `fLaC` + STREAMINFO `csd-0`), MP3 (`audio/mpeg`,
+//!   CSD-less MPEG audio frames) and AMR-NB/AMR-WB (`audio/3gpp`, `audio/amr-wb`, CSD-less storage-format frames),
+//!   with host-testable parsers, `MediaFormat` descriptions, [`audio_formats::AudioCodec`] and high-level decoders;
 //! * [`video_config`] — self-contained H.264/H.265 configuration-record, VP8/VP9 keyframe-header and AV1 `av1C`
 //!   parsers that build the CSD buffers `MediaFormat` expects (`csd-0` is the whole box; `csd-1` holds configOBUs);
 //! * [`video_pixels`] — crop/stride/slice-height and vendor color-format aware I420 conversion;
@@ -30,6 +33,7 @@
 //! validated on a physical device. See `README.md` for the precise supported subset and limitations.
 
 pub mod audio_decoder;
+pub mod audio_formats;
 pub mod audio_pcm;
 pub mod bit_reader;
 pub mod error;
@@ -41,6 +45,15 @@ pub mod video_pixels;
 pub use audio_decoder::{
     AacDecoder, AudioDecoder, OPUS_SAMPLE_RATE, OPUS_SEEK_PREROLL_NS, OpusChannelMapping, OpusDecoder, OpusHead,
     OpusMediaFormatSpec, opus_codec_delay_ns, opus_media_format, opus_media_format_description, parse_opus_head,
+};
+pub use audio_formats::{
+    AmrDecoder, AmrFrameHeader, AmrMediaFormatSpec, AmrVariant, AudioCodec, FLAC_CSD_LENGTH,
+    FLAC_METADATA_BLOCK_STREAMINFO, FLAC_STREAMINFO_LENGTH, FlacConfiguration, FlacDecoder, FlacMediaFormatSpec,
+    FlacStreamInfo, MIME_AMR_NB, MIME_AMR_WB, MIME_FLAC, MIME_MP3, Mp3Decoder,
+    Mp3FrameHeader, Mp3MediaFormatSpec, MpegAudioLayer, MpegAudioVersion, amr_frame_size,
+    amr_media_format, amr_media_format_description, flac_frame_has_sync, flac_media_format,
+    flac_media_format_description, mp3_frame_header, mp3_media_format, mp3_media_format_description,
+    parse_amr_frame, parse_flac_codec_private, parse_flac_configuration, parse_flac_stream_info, parse_mp3_frame,
 };
 pub use audio_pcm::{
     AudioSampleSpec, AudioTimeline, ENCODING_PCM_16BIT, ENCODING_PCM_FLOAT, PcmBlock, PcmBuffer, PcmEncoding,
