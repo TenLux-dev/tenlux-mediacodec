@@ -590,4 +590,4 @@ original Ladybird copyright notices are retained in those files. Licensed under 
 
 ## Support the project
 
-`tenlux-mediacodec` is free and open source. If it is useful to you, you can support TenLux development via Lava: [Support the project (English)](https://tenlux.tech/limes/support/en/) · [Поддержать проект (русский)](https://tenlux.tech/limes/support/).
+`tenlux-mediacodec` is free and open source. If it is useful to you, you can support TenLux development via Lava: [Support the project (English)](https://tenlux.tech/support/en/) · [Поддержать проект (русский)](https://tenlux.tech/support/).
