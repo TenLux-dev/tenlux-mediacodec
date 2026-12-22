@@ -587,3 +587,7 @@ not an official Ladybird project and is not affiliated with or endorsed by the L
 
 Copyright (c) 2026 TenLux. Portions are derived from the Ladybird MediaCodec backend and its codec parsers; the
 original Ladybird copyright notices are retained in those files. Licensed under **BSD-2-Clause**; see [LICENSE](LICENSE).
+
+## Support the project
+
+`tenlux-mediacodec` is free and open source. If it is useful to you, you can support TenLux development via Lava: [Support the project (English)](https://tenlux.tech/limes/support/en/) · [Поддержать проект (русский)](https://tenlux.tech/limes/support/).
